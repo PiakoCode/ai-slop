@@ -220,6 +220,7 @@ Scope {
                     radius: 28
                     samples: 33
                     visible: false
+                    cached: true // 缓存，减少计算占用
                 }
 
                 // Clip the blurred image to the card's rounded corners.
