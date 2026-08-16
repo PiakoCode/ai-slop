@@ -191,7 +191,7 @@ Scope {
             visible: !root.editing
             // Translucent frosted glass when no image; transparent when the
             // blurred image below provides the background.
-            color: root.hasBackgroundImage ? "transparent" : "#B32B2930"
+            color: root.hasBackgroundImage ? "transparent" : Md3Theme.cardBackground
             radius: Md3Theme.radiusExtraLarge
             border.width: 1
             border.color: Md3Theme.outlineVariant
@@ -217,7 +217,7 @@ Scope {
                     id: bgBlur
                     anchors.fill: parent
                     source: bgImage
-                    radius: 28
+                    radius: 16
                     samples: 33
                     visible: false
                     cached: true // 缓存，减少计算占用
@@ -239,11 +239,11 @@ Scope {
                     visible: false
                 }
 
-                // Dark scrim for text legibility over the image.
+                // Scrim for text legibility over the image (light/dark aware).
                 Rectangle {
                     anchors.fill: parent
                     radius: Md3Theme.radiusExtraLarge
-                    color: Qt.rgba(0, 0, 0, 0.45)
+                    color: Md3Theme.scrimOverlay
                 }
             }
 

@@ -41,8 +41,10 @@ cp shell.qml CountdownWidget.qml Md3Theme.qml ~/.config/quickshell/
 
 ## 自定义
 
-- **配色**：编辑 `Md3Theme.qml`，替换 MD3 色值（当前为 Material 3 Baseline 暗色方案），
-  或换一个种子色派生自己的方案。
+- **配色 / 深浅色**：`Md3Theme.qml` 内置 Material 3（**蓝色种子 #0061A4**）的**浅色 + 深色**两套色板，
+  通过 `Qt.styleHints.colorScheme` 自动跟随系统（KDE）配色，切换系统浅/深色时组件**实时自动切换**。
+  如需强制某一模式，把 `Md3Theme.qml` 里的 `isDark` 改成 `true`/`false` 即可；
+  想换颜色则替换对应的 `lightXxx` / `darkXxx` 色值（可用 material-color-utilities 从任意种子色生成）。
 - **位置 / 边距**：编辑 `CountdownWidget.qml` 中 `PanelWindow` 的
   `anchors`（`bottom: true` / `right: true`）与 `margins`（默认距边 24px）。
 - **层级**：`aboveWindows: false` 表示位于桌面层（在窗口之下，类似桌面挂件）。
