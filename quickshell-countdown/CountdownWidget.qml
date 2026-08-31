@@ -169,16 +169,17 @@ Scope {
         implicitWidth: 344
         implicitHeight: (root.editing ? editCard.height : displayCard.height) + 6
 
+        // 组件阴影
         // Soft elevation shadow behind whichever card is visible.
-        Rectangle {
-            id: shadow
-            x: 0
-            y: 6
-            width: parent.width
-            height: parent.height - 6
-            radius: Md3Theme.radiusExtraLarge
-            color: Qt.rgba(0, 0, 0, 0.35)
-        }
+        // Rectangle {
+        //     id: shadow
+        //     x: 0
+        //     y: 6
+        //     width: parent.width
+        //     height: parent.height - 6
+        //     radius: Md3Theme.radiusExtraLarge
+        //     color: Qt.rgba(0, 0, 0, 0.35)
+        // }
 
         // =====================================================================
         // Display card

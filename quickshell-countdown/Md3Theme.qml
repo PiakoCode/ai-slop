@@ -191,7 +191,7 @@ Singleton {
     readonly property int fsLabelMedium: 12
 
     // ---- Shape ----
-    readonly property int radiusExtraLarge: 28
+    readonly property int radiusExtraLarge: 20 // 控制组件外框圆角
     readonly property int radiusLarge: 16
     readonly property int radiusMedium: 12
     readonly property int radiusSmall: 8
