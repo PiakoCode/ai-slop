@@ -45,6 +45,8 @@ cp shell.qml CountdownWidget.qml Md3Theme.qml ~/.config/quickshell/
   通过 `Qt.styleHints.colorScheme` 自动跟随系统（KDE）配色，切换系统浅/深色时组件**实时自动切换**。
   如需强制某一模式，把 `Md3Theme.qml` 里的 `isDark` 改成 `true`/`false` 即可；
   想换颜色则替换对应的 `lightXxx` / `darkXxx` 色值（可用 material-color-utilities 从任意种子色生成）。
+- **字体**：所有文字使用统一的字体，在 `Md3Theme.qml` 的 `fontFamily` 一处修改即可全组件生效；
+  设为 `""` 则回退到系统默认字体（如 `"Noto Sans CJK SC"`）。
 - **位置 / 边距**：编辑 `CountdownWidget.qml` 中 `PanelWindow` 的
   `anchors`（`bottom: true` / `right: true`）与 `margins`（默认距边 24px）。
 - **层级**：`aboveWindows: false` 表示位于桌面层（在窗口之下，类似桌面挂件）。

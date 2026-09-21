@@ -190,6 +190,15 @@ Singleton {
     readonly property int fsBodyMedium: 14
     readonly property int fsLabelMedium: 12
 
+    // ---- Fonts ----
+    // 全局字体：组件里所有文字统一从这里取，改这一处即可全局生效。
+    // 留空 "" 表示使用系统默认字体；常用中文字体如 "Noto Sans CJK SC"。
+    // readonly property string fontFamily: "Noto Sans CJK SC"
+
+    readonly property string fontFamily: "MiSans"
+
+    // readonly property string fontFamily: "Sarasa UI SC"
+
     // ---- Shape ----
     readonly property int radiusExtraLarge: 20 // 控制组件外框圆角
     readonly property int radiusLarge: 16

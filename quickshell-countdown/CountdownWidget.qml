@@ -261,9 +261,10 @@ Scope {
                     width: parent.width
                     horizontalAlignment: Text.AlignHCenter
                     text: cfg.title
+                    font.family: Md3Theme.fontFamily
                     color: Md3Theme.surfaceOn
                     font.pixelSize: Md3Theme.fsTitleLarge
-                    font.weight: Font.DemiBold
+                    font.weight: Font.Bold
                     elide: Text.ElideRight
                     maximumLineCount: 1
                 }
@@ -283,6 +284,7 @@ Scope {
                         id: numberText
                         x: (parent.width - parent.pairWidth) / 2
                         text: root.daysLabel
+                        font.family: Md3Theme.fontFamily
                         color: Md3Theme.primary
                         font.pixelSize: Md3Theme.fsDisplayLarge
                         font.weight: Font.Bold
@@ -292,12 +294,13 @@ Scope {
                         id: unitText
                         visible: root.showUnit
                         text: "天"
+                        font.family: Md3Theme.fontFamily
                         anchors.baseline: numberText.baseline
                         anchors.left: numberText.right
                         anchors.leftMargin: 6
                         color: Md3Theme.surfaceVariantOn
                         font.pixelSize: Md3Theme.fsHeadlineSmall
-                        font.weight: Font.Medium
+                        font.weight: Font.Bold
                     }
                 }
             }
@@ -335,6 +338,7 @@ Scope {
                     width: parent.width
                     horizontalAlignment: Text.AlignHCenter
                     text: "设置倒数日"
+                    font.family: Md3Theme.fontFamily
                     color: Md3Theme.surfaceOn
                     font.pixelSize: Md3Theme.fsTitleLarge
                     font.weight: Font.DemiBold
@@ -345,6 +349,7 @@ Scope {
                     id: titleField
                     width: parent.width
                     text: root.formTitle
+                    font.family: Md3Theme.fontFamily
                     onTextChanged: root.formTitle = text
                     placeholderText: "事件名称，例如：新年"
                     color: Md3Theme.surfaceOn
@@ -367,6 +372,7 @@ Scope {
                     id: dateField
                     width: parent.width
                     text: root.formDate
+                    font.family: Md3Theme.fontFamily
                     onTextChanged: root.formDate = text
                     placeholderText: "目标日期，例如：2026-01-01"
                     color: Md3Theme.surfaceOn
@@ -393,6 +399,7 @@ Scope {
                     id: imageField
                     width: parent.width
                     text: root.formImage
+                    font.family: Md3Theme.fontFamily
                     onTextChanged: root.formImage = text
                     placeholderText: "背景图片路径（可选）"
                     color: Md3Theme.surfaceOn
@@ -415,6 +422,7 @@ Scope {
                     visible: root.formError !== ""
                     width: parent.width
                     text: root.formError
+                    font.family: Md3Theme.fontFamily
                     color: Md3Theme.error
                     font.pixelSize: Md3Theme.fsBodyMedium
                     wrapMode: Text.Wrap
@@ -434,6 +442,7 @@ Scope {
                         Text {
                             anchors.centerIn: parent
                             text: "取消"
+                            font.family: Md3Theme.fontFamily
                             color: Md3Theme.primary
                             font.pixelSize: Md3Theme.fsBodyLarge
                             font.weight: Font.Medium
@@ -453,6 +462,7 @@ Scope {
                         Text {
                             anchors.centerIn: parent
                             text: "保存"
+                            font.family: Md3Theme.fontFamily
                             color: Md3Theme.primaryOn
                             font.pixelSize: Md3Theme.fsBodyLarge
                             font.weight: Font.Medium
