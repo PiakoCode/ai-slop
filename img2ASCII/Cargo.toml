@@ -1,0 +1,40 @@
+[package]
+name = "img2ascii"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Turn pictures into colored character mosaics and other ASCII art"
+license = "MIT"
+publish = false
+
+[lib]
+name = "img2ascii"
+path = "src/lib.rs"
+
+[[bin]]
+name = "img2ascii"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = [
+    "bmp",
+    "gif",
+    "ico",
+    "jpeg",
+    "png",
+    "pnm",
+    "qoi",
+    "tga",
+    "tiff",
+    "webp",
+] }
+terminal_size = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
