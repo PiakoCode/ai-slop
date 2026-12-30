@@ -2,9 +2,15 @@
 
 用 Rust 编写的图片转 ASCII 字符画工具：保留原图配色，把每个字符当作一个“像素”，输出可以当壁纸的高清字符画。
 
+原图：
+
+![KasiaKarate 原图](docs/examples/kasia-karate-original.jpg)
+
+转换后的 ASCII 字符画：
+
 ![KasiaKarate 转换示例](docs/examples/kasia-karate.png)
 
-上图由 2048×1152 的 `KasiaKarate.jpg` 生成：默认 1920×1080 画布、274×77 个字符、内置 JetBrains Mono 字体、`#232627` 背景。
+字符画由 2048×1152 的 `KasiaKarate.jpg` 生成：默认 1920×1080 画布、274×77 个字符、内置 JetBrains Mono 字体、`#232627` 背景。
 
 ## 快速开始
 
