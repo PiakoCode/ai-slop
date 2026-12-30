@@ -12,6 +12,15 @@
 
 字符画由 2048×1152 的 `KasiaKarate.jpg` 生成：默认 1920×1080 画布、274×77 个字符、内置 JetBrains Mono 字体、`#232627` 背景。
 
+高密度 + 提亮版本（639×180 字符，更接近原图观感）：
+
+![KasiaKarate 高密度示例](docs/examples/kasia-karate-dense.png)
+
+```bash
+./target/release/img2ascii /path/to/KasiaKarate.jpg -o kasia-dense.png \
+  --width 1920 --font-size 5 --brightness 0.18 --gamma 1.15 --contrast 1.05 --dither
+```
+
 ## 快速开始
 
 ```bash
