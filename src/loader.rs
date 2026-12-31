@@ -114,36 +114,11 @@ impl Loader {
                 let job = rx.try_iter().last().unwrap_or(job);
                 let current = || shared.lock().unwrap().latest == job.ticket;
                 let view = &job.view;
-                if job.visible_needed {
-                    let mut slots = Vec::with_capacity(view.pages.len());
-                    for &index in &view.pages {
-                        if !current() {
-                            break;
-                        }
-                        let hit = shared.lock().unwrap().hit(index, view.target);
-                        let result = match hit {
-                            Some(page) => Ok(page),
-                            None => decode(&mut book, index, view.target).inspect(|raster| {
-                                shared.lock().unwrap().store(
-                                    job.ticket,
-                                    index,
-                                    raster,
-                                    &view.pages,
-                                );
-                            }),
-                        };
-                        slots.push(result);
-                    }
-                    if current()
-                        && proxy
-                            .send(Spread {
-                                ticket: job.ticket,
-                                slots,
-                            })
-                            .is_err()
-                    {
-                        break;
-                    }
+                if job.visible_needed
+                    && let Some(spread) = load_visible(&mut book, &shared, &job, &scale::decode)
+                    && proxy.send(spread).is_err()
+                {
+                    break;
                 }
                 if options.budget > 0 && options.ahead > 0 && current() {
                     // Yield to key repeats before spending CPU on speculative decoding.
@@ -211,6 +186,80 @@ impl Loader {
         });
         ready.map(|slots| Spread { ticket, slots })
     }
+}
+
+fn load_visible(
+    book: &mut Book,
+    shared: &Mutex<State>,
+    job: &Request,
+    decode_image: &(impl Fn(Vec<u8>, Target) -> anyhow::Result<Raster> + Sync),
+) -> Option<Spread> {
+    let view = &job.view;
+    let current = || shared.lock().unwrap().latest == job.ticket;
+    // Recheck after prefetch. Never hold the cache lock during I/O or decoding.
+    let hits: Vec<_> = {
+        let mut state = shared.lock().unwrap();
+        if state.latest != job.ticket {
+            return None;
+        }
+        view.pages
+            .iter()
+            .map(|&i| state.hit(i, view.target))
+            .collect()
+    };
+    let decode_page = |bytes| {
+        decode_image(bytes, view.target)
+            .map(Arc::new)
+            .map_err(|e| e.to_string())
+    };
+    let load = |book: &mut Book, index| {
+        if !current() {
+            return None;
+        }
+        let bytes = book.read(index).map_err(|e| e.to_string());
+        current().then(|| bytes.and_then(decode_page))
+    };
+
+    // Only the loader touches the ZIP cursor. Overlap the first decode with
+    // reading and decoding the second page, and join even on cancellation.
+    let slots = if let ([first, second], [None, None]) = (view.pages.as_slice(), hits.as_slice()) {
+        let bytes = book.read(*first).map_err(|e| e.to_string());
+        if !current() {
+            return None;
+        }
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new().name("cbz-page".into());
+            let Ok(handle) = worker.spawn_scoped(scope, move || bytes.and_then(decode_page)) else {
+                // If thread creation fails, re-read the moved buffer and run serially.
+                return Some(vec![load(book, *first)?, load(book, *second)?]);
+            };
+            let right = load(book, *second);
+            let left = handle.join().unwrap_or_else(|_| Err("图片解码失败".into()));
+            Some(vec![left, right?])
+        })?
+    } else {
+        let mut slots = Vec::with_capacity(hits.len());
+        for (&index, hit) in view.pages.iter().zip(&hits) {
+            slots.push(match hit {
+                Some(page) => Ok(page.clone()),
+                None => load(book, index)?,
+            });
+        }
+        slots
+    };
+
+    let mut state = shared.lock().unwrap();
+    for ((&index, hit), result) in view.pages.iter().zip(hits).zip(&slots) {
+        if hit.is_none()
+            && let Ok(page) = result
+        {
+            state.store(job.ticket, index, page, &view.pages);
+        }
+    }
+    (state.latest == job.ticket).then_some(Spread {
+        ticket: job.ticket,
+        slots,
+    })
 }
 
 fn decode(book: &mut Book, index: usize, target: Target) -> Result<Arc<Raster>, String> {
@@ -320,6 +369,57 @@ mod tests {
         assert!(app.wait_until(Duration::from_secs(3), || !received.borrow().is_empty()));
         assert_eq!(*received.borrow(), [(1, vec![false, true])]);
         assert!(loader.load(2, view, true).is_none());
+    }
+
+    #[test]
+    fn cold_pair_decodes_overlap_and_stale_pairs_are_discarded() {
+        use std::sync::Condvar;
+
+        let (dir, _app, loader) = setup(Options {
+            budget: 0,
+            ahead: 0,
+        });
+        let mut book = Book::open(dir.path()).unwrap();
+        let job = Request {
+            ticket: 1,
+            view: View {
+                pages: vec![1, 0],
+                double: true,
+                ..single(0)
+            },
+            forward: true,
+            visible_needed: true,
+        };
+        loader.state.lock().unwrap().latest = job.ticket;
+
+        // Each decoder waits for the other to enter. A timeout fails the test
+        // instead of deadlocking if decoding becomes serial again.
+        let entered = Mutex::new(0);
+        let both = Condvar::new();
+        let spread = load_visible(&mut book, &loader.state, &job, &|bytes, target| {
+            let mut count = entered.lock().unwrap();
+            *count += 1;
+            both.notify_all();
+            let (count, _) = both
+                .wait_timeout_while(count, Duration::from_secs(3), |n| *n < 2)
+                .unwrap();
+            anyhow::ensure!(*count == 2, "decoders did not overlap");
+            drop(count);
+            scale::decode(bytes, target)
+        })
+        .unwrap();
+        let colors: Vec<_> = spread
+            .slots
+            .iter()
+            .map(|page| page.as_ref().unwrap().pixels.get_pixel(0, 0)[0])
+            .collect();
+        assert_eq!(colors, [20, 0]);
+
+        let stale = load_visible(&mut book, &loader.state, &job, &|bytes, target| {
+            loader.state.lock().unwrap().latest = job.ticket + 1;
+            scale::decode(bytes, target)
+        });
+        assert!(stale.is_none());
     }
 
     #[test]

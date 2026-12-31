@@ -80,6 +80,11 @@ pub fn decode(bytes: Vec<u8>, target: Target) -> Result<Raster> {
     } else {
         None
     };
+    // Avoid two large full-resolution buffers plus resize scratch at once.
+    // Reduced JPEGs skip this gate, even for large original dimensions.
+    static LARGE_DECODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _large_decode = (reduced.is_none() && decoder.total_bytes() > 64 * 1024 * 1024)
+        .then(|| LARGE_DECODE.lock().unwrap_or_else(|e| e.into_inner()));
     let page = match reduced {
         Some(page) => page,
         None => DynamicImage::from_decoder(decoder).context("图片解码失败")?,
