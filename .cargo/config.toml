@@ -1,0 +1,2 @@
+[env]
+OPENTUI_LIB_DIR = { value = ".build-deps/native", relative = true }

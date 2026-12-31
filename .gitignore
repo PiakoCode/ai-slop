@@ -1,3 +1,5 @@
 node_modules
 *.cbz
 dist/
+/target/
+/.build-deps/
