@@ -44,7 +44,8 @@ fn rounded_dimension(numerator: u64, denominator: u32) -> u32 {
 
 /// Decodes a page and keeps the source dimensions in its display orientation.
 pub fn decode(bytes: Vec<u8>, target: Target) -> Result<Raster> {
-    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
+    let jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
     let mut limits = Limits::default();
     limits.max_alloc = Some(320 * 1024 * 1024);
     reader.limits(limits);
@@ -74,13 +75,43 @@ pub fn decode(bytes: Vec<u8>, target: Target) -> Result<Raster> {
         (target_width, target_height)
     };
 
-    let page = DynamicImage::from_decoder(decoder).context("图片解码失败")?;
+    let reduced = if jpeg && resize_dimensions != (width, height) {
+        reduced_jpeg(&bytes, resize_dimensions)
+    } else {
+        None
+    };
+    let page = match reduced {
+        Some(page) => page,
+        None => DynamicImage::from_decoder(decoder).context("图片解码失败")?,
+    };
     let mut page = shrink(page, resize_dimensions);
     page.apply_orientation(orientation);
     Ok(Raster {
         source,
         pixels: page.into_rgba8(),
     })
+}
+
+// Ask the same JPEG decoder used by image to reduce the IDCT before
+// materializing pixels. Unsupported JPEG variants use the normal decoder.
+fn reduced_jpeg(bytes: &[u8], target: (u32, u32)) -> Option<DynamicImage> {
+    use zune_jpeg::{
+        JpegDecoder, JpegScale,
+        zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
+    };
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut jpeg = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    jpeg.decode_headers().ok()?;
+    for ratio in [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half] {
+        let (w, h) = jpeg.scaled_dimensions(ratio)?;
+        if w < target.0 as usize || h < target.1 as usize {
+            continue;
+        }
+        let mut pixels = vec![0; jpeg.scaled_output_buffer_size(ratio)?];
+        jpeg.decode_scaled_into(ratio, &mut pixels).ok()?;
+        return image::RgbImage::from_raw(w as u32, h as u32, pixels).map(DynamicImage::ImageRgb8);
+    }
+    None
 }
 
 fn shrink(mut page: DynamicImage, (width, height): (u32, u32)) -> DynamicImage {
@@ -106,6 +137,30 @@ fn shrink(mut page: DynamicImage, (width, height): (u32, u32)) -> DynamicImage {
 mod tests {
     use super::{Target, decode};
     use image::{ExtendedColorType, GrayImage, ImageEncoder, Luma, Rgba, codecs::png::PngEncoder};
+
+    #[test]
+    fn jpeg_uses_reduced_dimensions_before_the_final_resize() {
+        let mut bytes = Vec::new();
+        let pixels = [222, 80, 30].repeat(257 * 385);
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode(&pixels, 257, 385, ExtendedColorType::Rgb8)
+            .unwrap();
+        let preview = super::reduced_jpeg(&bytes, (30, 44)).unwrap();
+        assert_eq!((preview.width(), preview.height()), (33, 49));
+        let raster = decode(
+            bytes,
+            Target {
+                width: 30,
+                height: 44,
+                fit_width: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(raster.source, (257, 385));
+        assert_eq!(raster.pixels.dimensions(), (29, 44));
+        let p = raster.pixels.get_pixel(10, 10);
+        assert!(p[0] > 200 && p[1] < 100 && p[2] < 60);
+    }
 
     #[test]
     fn fits_either_axis_and_rounds_to_the_nearest_pixel() {

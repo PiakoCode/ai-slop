@@ -124,3 +124,99 @@ fn resume_uses_legacy_progress_format() {
     assert_eq!(library::resume(Some(temp.path()), path), Some(4));
     assert_eq!(library::resume(None, path), None);
 }
+
+#[test]
+fn rapid_turns_never_paint_a_mixed_spread() {
+    let dir = fixture();
+    for (name, rgb) in [
+        ("11.png", [255, 255, 0]),
+        ("12.png", [0, 255, 255]),
+        ("13.png", [255, 0, 255]),
+    ] {
+        RgbImage::from_pixel(150, 200, Rgb(rgb))
+            .save(dir.path().join(name))
+            .unwrap();
+    }
+    let view = app(dir.path(), &["--double", "--cache-mib", "0"]);
+    let first = ready(&view);
+    assert!(first.row(0).contains("1–2 / 6"));
+    let pair = |f: &Capture| (f.cell(40, 10).unwrap().fg, f.cell(51, 10).unwrap().fg);
+    let last = (Color::rgb(0, 255, 255), Color::rgb(255, 0, 255));
+    for _ in 0..8 {
+        view.press("right");
+        view.press("left");
+    }
+    view.press("end");
+    // Before the last spread arrives, either the old pair or the new pair is
+    // valid. An empty slot, intermediate spread or partial update is not.
+    for _ in 0..150 {
+        let frame = view.render();
+        if frame.row(0).contains("5–6 / 6") {
+            assert_eq!(pair(&frame), last);
+            return;
+        }
+        assert_eq!(pair(&frame), pair(&first), "{}", frame.text());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("last spread did not arrive");
+}
+
+#[test]
+fn target_matches_physical_pixels_zoom_and_toolbar() {
+    use crate::ui::{Camera, Ui};
+    let app = TestApp::new(120, 40);
+    app.session()
+        .set_image_resolution(120, 40, 1200, 800)
+        .unwrap();
+    let ui = Ui::new(&app, ImageProtocol::Kitty);
+    let mut camera = Camera::default();
+    let target = ui.target(&app, 2, camera, false);
+    assert_eq!((target.width, target.height), (750, 950));
+    camera.width = true;
+    camera.zoom = 2.;
+    let target = ui.target(&app, 1, camera, true);
+    assert_eq!((target.width, target.height), (3000, 2000));
+    assert!(target.fit_width);
+}
+
+#[test]
+fn long_strip_upload_tracks_the_visible_region() {
+    use crate::ui::{Camera, Ui};
+    use cbz_reader::Raster;
+    use image::{Rgba, RgbaImage};
+    use std::sync::Arc;
+
+    let app = TestApp::new(100, 32);
+    let mut ui = Ui::new(&app, ImageProtocol::Blocks);
+    let page = Arc::new(Raster {
+        source: (200, 26_000),
+        pixels: RgbaImage::from_fn(200, 26_000, |_, y| {
+            if y < 13_000 {
+                Rgba([255, 0, 0, 255])
+            } else {
+                Rgba([0, 0, 255, 255])
+            }
+        }),
+    });
+    ui.present(&loader::Spread {
+        ticket: 1,
+        slots: vec![Ok(page.clone()), Ok(page)],
+    });
+    for (y, color) in [(0., Color::rgb(255, 0, 0)), (1., Color::rgb(0, 0, 255))] {
+        ui.begin(&app);
+        ui.pages(
+            &app,
+            2,
+            Camera {
+                width: true,
+                y,
+                ..Camera::default()
+            },
+            false,
+        );
+        let frame = app.render();
+        for x in [30, 70] {
+            assert_eq!(frame.cell(x, 15).unwrap().fg, color);
+        }
+    }
+}

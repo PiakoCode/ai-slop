@@ -1,7 +1,7 @@
 use crate::{
     Args,
     library::{self, Item, Kind},
-    loader::{Loader, Page},
+    loader::{Loader, Options, Spread, View},
     ui::{Camera, Ui},
 };
 use anyhow::{Context, Result};
@@ -23,6 +23,9 @@ struct Reading {
     path: PathBuf,
     names: Vec<String>,
     loader: Loader,
+    requested: Option<View>,
+    shown: Option<(View, Camera)>,
+    forward: bool,
     page: usize,
     camera: Camera,
     full: bool,
@@ -32,6 +35,7 @@ struct Reading {
 
 pub struct Reader {
     ui: Ui,
+    options: Options,
     dir: PathBuf,
     items: Vec<Item>,
     selected: usize,
@@ -48,6 +52,10 @@ impl Reader {
     pub fn attach(app: &App, args: Args) -> Result<Rc<RefCell<Self>>> {
         let mut state = Self {
             ui: Ui::new(app, args.protocol.into()),
+            options: Options {
+                budget: args.cache_mib as usize * 1024 * 1024,
+                ahead: args.preload.into(),
+            },
             dir: std::env::current_dir()?,
             items: vec![],
             selected: 0,
@@ -99,16 +107,31 @@ impl Reader {
             reader.borrow_mut().input(cx.app(), code);
         });
         let reader = state.clone();
-        app.on_resize(move |cx, _, _| reader.borrow_mut().draw(cx.app()));
+        // The terminal can report its pixel size after the initial frame or a resize.
+        let mut refresh = Self::check_resolution(app, &reader);
+        app.on_resize(move |cx, _, _| {
+            cx.app().cancel_timer(refresh);
+            reader.borrow_mut().draw(cx.app());
+            refresh = Self::check_resolution(cx.app(), &reader);
+        });
         let reader = state.clone();
-        app.on_message::<Page>(move |cx, page| {
+        app.on_message::<Spread>(move |cx, spread| {
             let mut state = reader.borrow_mut();
-            if state.ticket == page.ticket && state.reading.is_some() {
-                state.ui.loaded(cx.app(), page);
+            if state.ticket == spread.ticket && state.reading.is_some() {
+                state.present(spread);
                 state.draw(cx.app());
             }
         });
         Ok(state)
+    }
+
+    fn check_resolution(app: &App, reader: &Rc<RefCell<Self>>) -> opentui::app::TimerId {
+        let reader = Rc::downgrade(reader);
+        app.set_timeout(std::time::Duration::from_millis(220), move |cx| {
+            if let Some(reader) = reader.upgrade() {
+                reader.borrow_mut().draw(cx.app());
+            }
+        })
     }
 
     pub fn save(&self) -> Result<()> {
@@ -161,23 +184,43 @@ impl Reader {
         self.reading = Some(Reading {
             path: source.into(),
             names,
-            loader: Loader::new(book, app.proxy()),
+            loader: Loader::new(book, app.proxy(), self.options),
+            requested: None,
+            shown: None,
+            forward: true,
             page: index,
             camera: Camera::default(),
             full: false,
             jump: None,
             contents: None,
         });
-        self.reload();
+        self.ui.reset();
         Ok(())
     }
 
-    fn reload(&mut self) {
+    fn present(&mut self, spread: &Spread) {
+        let r = self.reading.as_mut().unwrap();
+        self.ui.present(spread);
+        r.shown = Some((r.requested.clone().unwrap(), r.camera));
+    }
+
+    fn request(&mut self, app: &App) {
         let Some(r) = &mut self.reading else { return };
-        self.ticket += 1;
-        self.ui.reset();
         let pages = layout::spread(r.page, r.names.len(), self.double, self.rtl);
-        r.loader.load(self.ticket, pages);
+        let target = self.ui.target(app, pages.len(), r.camera, r.full);
+        let desired = View {
+            pages,
+            target,
+            double: self.double,
+        };
+        if r.requested.as_ref() == Some(&desired) {
+            return;
+        }
+        self.ticket += 1;
+        r.requested = Some(desired.clone());
+        if let Some(spread) = r.loader.load(self.ticket, desired, r.forward) {
+            self.present(&spread);
+        }
     }
 
     fn input(&mut self, app: &App, key: KeyCode) {
@@ -259,18 +302,8 @@ impl Reader {
                 PageDown | Char(' ') => r.page = turn(true),
                 Home => r.page = 0,
                 End => r.page = layout::last(total, self.double),
-                Char('v') => {
-                    self.double = !self.double;
-                    self.reload();
-                    return;
-                }
-                Char('r') => {
-                    self.rtl = !self.rtl;
-                    if self.double {
-                        self.reload();
-                    }
-                    return;
-                }
+                Char('v') => self.double = !self.double,
+                Char('r') => self.rtl = !self.rtl,
                 Char('t') => r.contents = Some(old),
                 Char('g') => r.jump = Some(String::new()),
                 Char(c @ '1'..='9') => r.jump = Some(c.to_string()),
@@ -314,7 +347,7 @@ impl Reader {
         if r.page != old {
             r.camera.x = 0.5;
             r.camera.y = 0.;
-            self.reload();
+            r.forward = r.page > old;
         }
     }
 
@@ -325,7 +358,8 @@ impl Reader {
         if self.help {
             return self.ui.help();
         }
-        let Some(r) = &self.reading else {
+        self.request(app);
+        let Some(r) = &mut self.reading else {
             return self.ui.shelf(
                 &self.dir.to_string_lossy(),
                 &self.items,
@@ -337,10 +371,21 @@ impl Reader {
             return self.ui.contents(&r.names, selected);
         }
         let total = r.names.len();
-        let order = layout::spread(r.page, total, self.double, self.rtl);
+        let requested = r.requested.as_ref().unwrap();
+        let (view, cam) = if let Some((shown, camera)) = &mut r.shown {
+            // Preserve the actual page labels and crop until a new spread is ready.
+            if shown.pages == requested.pages {
+                *camera = r.camera;
+            }
+            (&*shown, *camera)
+        } else {
+            (requested, r.camera)
+        };
+        let order = &view.pages;
+        let pending = view != requested;
         let full = r.full && r.jump.is_none();
         if !full {
-            let page = r.page + 1;
+            let page = *order.iter().min().unwrap() + 1;
             let count = if order.len() == 2 {
                 format!("{page}–{} / {total}", page + 1)
             } else {
@@ -354,6 +399,8 @@ impl Reader {
                 .join(" │ ");
             let footer = if let Some(jump) = &r.jump {
                 format!(" 跳到 {jump}▏  1–{total}  Enter 确认  Esc 取消")
+            } else if pending && view.pages != requested.pages {
+                format!(" 正在读取第 {} 页…", r.page + 1)
             } else {
                 let display = if self.double { "双页" } else { "单页" };
                 let direction = if self.rtl { "右→左" } else { "左→右" };
@@ -366,7 +413,7 @@ impl Reader {
             self.ui
                 .bars(&format!("{name}  /  {pages}"), &count, &footer);
         }
-        self.ui.pages(order.len(), r.camera, full);
+        self.ui.pages(app, order.len(), cam, full);
     }
 }
 

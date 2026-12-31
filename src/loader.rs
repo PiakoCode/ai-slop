@@ -1,90 +1,340 @@
-use anyhow::{Context, Result, ensure};
-use cbz_reader::book::Book;
-use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbaImage};
+use cbz_reader::{
+    Raster,
+    book::Book,
+    cache::{Cache, neighbors},
+    scale::{self, Target},
+};
 use opentui::app::AppProxy;
-use std::io::Cursor;
 use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
     mpsc::{self, Sender},
 };
+use std::time::Duration;
 
-pub struct Page {
+#[derive(Clone, Copy)]
+pub struct Options {
+    pub budget: usize,
+    pub ahead: usize,
+}
+
+/// The UI receives all slots for a spread together, including any per-page errors.
+pub struct Spread {
     pub ticket: u64,
-    pub slot: usize,
-    pub pixels: Result<RgbaImage>,
+    pub slots: Vec<Result<Arc<Raster>, String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct View {
+    pub pages: Vec<usize>,
+    pub target: Target,
+    pub double: bool,
+}
+
+impl View {
+    // The last unpaired page is displayed at full width.
+    fn target_for(&self, index: usize, total: usize) -> Target {
+        let mut target = self.target;
+        if self.double {
+            let anchor = *self.pages.iter().min().unwrap();
+            let single = index + 1 == total && index.abs_diff(anchor).is_multiple_of(2);
+            match (self.pages.len(), single) {
+                (1, false) => target.width = (target.width / 2).max(1),
+                (2, true) => target.width = target.width.saturating_mul(2),
+                _ => {}
+            }
+        }
+        target
+    }
 }
 
 struct Request {
     ticket: u64,
-    pages: Vec<usize>,
+    view: View,
+    forward: bool,
+    visible_needed: bool,
 }
 
-/// A single decoder bounds peak memory even when the user holds down a key.
-/// A new book gets its own sender, so queued indices never cross books.
+fn suitable(raster: &Raster, target: Target) -> bool {
+    let (w, h) = target.dimensions(raster.source);
+    let (rw, rh) = raster.pixels.dimensions();
+    // Reuse a slightly larger raster across small changes in terminal size.
+    rw >= w && rh >= h && rw <= w * 2 && rh <= h * 2
+}
+
+struct State {
+    cache: Cache,
+    latest: u64,
+    visible: Vec<usize>,
+}
+
+impl State {
+    fn hit(&mut self, index: usize, target: Target) -> Option<Arc<Raster>> {
+        if suitable(self.cache.peek(index)?, target) {
+            self.cache.get(index)
+        } else {
+            None
+        }
+    }
+
+    fn store(
+        &mut self,
+        ticket: u64,
+        index: usize,
+        raster: &Arc<Raster>,
+        protected: &[usize],
+    ) -> bool {
+        if self.latest == ticket {
+            self.cache.insert(index, raster.clone(), protected)
+        } else if self.visible.contains(&index) && self.cache.peek(index).is_none() {
+            // A page being prefetched may have become the next visible page.
+            self.cache.insert(index, raster.clone(), &self.visible)
+        } else {
+            false
+        }
+    }
+}
+
 pub struct Loader {
     sender: Sender<Request>,
-    current: Arc<AtomicU64>,
+    state: Arc<Mutex<State>>,
 }
 
 impl Loader {
-    pub fn new(mut book: Book, proxy: AppProxy) -> Self {
+    pub fn new(mut book: Book, proxy: AppProxy, options: Options) -> Self {
         let (sender, rx) = mpsc::channel::<Request>();
-        let current = Arc::new(AtomicU64::new(0));
-        let latest = current.clone();
+        let state = Arc::new(Mutex::new(State {
+            cache: Cache::new(options.budget),
+            latest: 0,
+            visible: Vec::new(),
+        }));
+        let shared = state.clone();
         std::thread::spawn(move || {
-            for request in rx {
-                for (slot, index) in request.pages.into_iter().enumerate() {
-                    if latest.load(Ordering::Relaxed) != request.ticket {
-                        break;
+            let mut next = rx.recv();
+            while let Ok(job) = next {
+                let job = rx.try_iter().last().unwrap_or(job);
+                let current = || shared.lock().unwrap().latest == job.ticket;
+                let view = &job.view;
+                if job.visible_needed {
+                    let mut slots = Vec::with_capacity(view.pages.len());
+                    for &index in &view.pages {
+                        if !current() {
+                            break;
+                        }
+                        let hit = shared.lock().unwrap().hit(index, view.target);
+                        let result = match hit {
+                            Some(page) => Ok(page),
+                            None => decode(&mut book, index, view.target).inspect(|raster| {
+                                shared.lock().unwrap().store(
+                                    job.ticket,
+                                    index,
+                                    raster,
+                                    &view.pages,
+                                );
+                            }),
+                        };
+                        slots.push(result);
                     }
-                    let pixels = book.read(index).and_then(decode);
-                    if latest.load(Ordering::Relaxed) != request.ticket {
-                        break;
-                    }
-                    if proxy
-                        .send(Page {
-                            ticket: request.ticket,
-                            slot,
-                            pixels,
-                        })
-                        .is_err()
+                    if current()
+                        && proxy
+                            .send(Spread {
+                                ticket: job.ticket,
+                                slots,
+                            })
+                            .is_err()
                     {
-                        return;
+                        break;
                     }
                 }
+                if options.budget > 0 && options.ahead > 0 && current() {
+                    // Yield to key repeats before spending CPU on speculative decoding.
+                    if let Ok(newer) = rx.recv_timeout(Duration::from_millis(25)) {
+                        next = Ok(newer);
+                        continue;
+                    }
+                    let mut protected = view.pages.clone();
+                    let total = book.len();
+                    for index in neighbors(
+                        &view.pages,
+                        total,
+                        job.forward,
+                        options.ahead,
+                        options.ahead.div_ceil(2),
+                    ) {
+                        if !current() {
+                            break;
+                        }
+                        let target = view.target_for(index, total);
+                        let hit = shared
+                            .lock()
+                            .unwrap()
+                            .cache
+                            .peek(index)
+                            .is_some_and(|page| suitable(page, target));
+                        if !hit {
+                            let Ok(raster) = decode(&mut book, index, target) else {
+                                continue;
+                            };
+                            if !shared
+                                .lock()
+                                .unwrap()
+                                .store(job.ticket, index, &raster, &protected)
+                            {
+                                break;
+                            }
+                        }
+                        // Don't evict nearer pages to make room for more distant ones.
+                        protected.push(index);
+                    }
+                }
+                next = rx.recv();
             }
         });
-        Self { sender, current }
+        Self { sender, state }
     }
 
-    pub fn load(&self, ticket: u64, pages: Vec<usize>) {
-        self.current.store(ticket, Ordering::Relaxed);
-        let _ = self.sender.send(Request { ticket, pages });
+    /// A warm turn bypasses the worker even if a speculative decode is in progress.
+    pub fn load(&self, ticket: u64, view: View, forward: bool) -> Option<Spread> {
+        let mut state = self.state.lock().unwrap();
+        state.latest = ticket;
+        state.visible.clone_from(&view.pages);
+        let ready: Option<Vec<_>> = view
+            .pages
+            .iter()
+            .map(|&index| state.hit(index, view.target).map(Ok))
+            .collect();
+        drop(state);
+        let _ = self.sender.send(Request {
+            ticket,
+            view,
+            forward,
+            visible_needed: ready.is_none(),
+        });
+        ready.map(|slots| Spread { ticket, slots })
     }
+}
+
+fn decode(book: &mut Book, index: usize, target: Target) -> Result<Arc<Raster>, String> {
+    book.read(index)
+        .and_then(|bytes| scale::decode(bytes, target))
+        .map(Arc::new)
+        .map_err(|e| e.to_string())
 }
 
 impl Drop for Loader {
     fn drop(&mut self) {
-        self.current.store(0, Ordering::Relaxed);
+        let mut state = self.state.lock().unwrap();
+        state.latest = 0;
+        state.visible.clear();
     }
 }
 
-fn decode(bytes: Vec<u8>) -> Result<RgbaImage> {
-    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    let mut limits = Limits::default();
-    limits.max_alloc = Some(320 * 1024 * 1024);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder().context("无法识别图片")?;
-    let (w, h) = decoder.dimensions();
-    ensure!(
-        w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 40_000_000,
-        "图片尺寸超限"
-    );
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut page = DynamicImage::from_decoder(decoder).context("图片解码失败")?;
-    page.apply_orientation(orientation);
-    Ok(page.into_rgba8())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgb, RgbImage};
+    use opentui::testing::TestApp;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use tempfile::TempDir;
+
+    fn setup(options: Options) -> (TempDir, TestApp, Loader) {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            RgbImage::from_pixel(200, 400, Rgb([i * 20, 32, 64]))
+                .save(dir.path().join(format!("{i}.png")))
+                .unwrap();
+        }
+        let app = TestApp::new(80, 24);
+        let loader = Loader::new(Book::open(dir.path()).unwrap(), app.proxy(), options);
+        (dir, app, loader)
+    }
+
+    fn single(index: usize) -> View {
+        View {
+            pages: vec![index],
+            target: Target {
+                width: 100,
+                height: 80,
+                fit_width: false,
+            },
+            double: false,
+        }
+    }
+
+    #[test]
+    fn prefetch_is_a_synchronous_hit_and_zoom_requests_more_detail() {
+        let (_dir, app, loader) = setup(Options {
+            budget: 1024 * 1024,
+            ahead: 1,
+        });
+        assert!(loader.load(1, single(0), true).is_none());
+        assert!(app.wait_until(Duration::from_secs(3), || {
+            loader.state.lock().unwrap().cache.peek(1).is_some()
+        }));
+        let warm = loader
+            .load(2, single(1), true)
+            .expect("adjacent page should already be decoded");
+        let page = warm.slots[0].as_ref().unwrap();
+        assert_eq!(page.pixels.dimensions(), (40, 80));
+        let repeat = loader.load(3, single(1), true).unwrap();
+        assert!(Arc::ptr_eq(page, repeat.slots[0].as_ref().unwrap()));
+        let mut large = single(1);
+        large.target.height = 160;
+        assert!(loader.load(4, large.clone(), true).is_none());
+        assert!(app.wait_until(Duration::from_secs(3), || {
+            loader
+                .state
+                .lock()
+                .unwrap()
+                .cache
+                .peek(1)
+                .unwrap()
+                .pixels
+                .height()
+                == 160
+        }));
+        assert!(loader.load(5, large, false).is_some());
+    }
+
+    #[test]
+    fn a_failed_slot_and_a_good_slot_are_delivered_as_one_message_even_without_cache() {
+        let (dir, app, loader) = setup(Options {
+            budget: 0,
+            ahead: 4,
+        });
+        std::fs::write(dir.path().join("1.png"), b"bad").unwrap();
+        let view = View {
+            pages: vec![1, 0],
+            double: true,
+            ..single(0)
+        };
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let messages = received.clone();
+        app.on_message::<Spread>(move |_, spread| {
+            messages.borrow_mut().push((
+                spread.ticket,
+                spread.slots.iter().map(Result::is_ok).collect::<Vec<_>>(),
+            ));
+        });
+        assert!(loader.load(1, view.clone(), true).is_none());
+        assert!(app.wait_until(Duration::from_secs(3), || !received.borrow().is_empty()));
+        assert_eq!(*received.borrow(), [(1, vec![false, true])]);
+        assert!(loader.load(2, view, true).is_none());
+    }
+
+    #[test]
+    fn odd_last_page_is_prefetched_at_full_width() {
+        let pair = View {
+            pages: vec![3, 2],
+            double: true,
+            ..single(0)
+        };
+        assert_eq!(pair.target_for(4, 5).width, 200);
+        assert_eq!(pair.target_for(4, 6).width, 100);
+        let last = View {
+            double: true,
+            ..single(4)
+        };
+        assert_eq!(last.target_for(2, 5).width, 50);
+    }
 }

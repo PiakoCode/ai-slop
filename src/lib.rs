@@ -1,6 +1,6 @@
 pub mod book;
-pub mod layout;
 pub mod cache;
+pub mod layout;
 pub mod scale;
 
 /// Oriented source size and a display-sized copy of the same page.

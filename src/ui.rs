@@ -1,8 +1,10 @@
 use crate::library::Item;
-use crate::loader::Page;
-use cbz_reader::layout;
-use opentui::native::{Crop, Image, ImageProtocol};
+use crate::loader::Spread;
+use cbz_reader::scale::Target;
+use cbz_reader::{Raster, layout};
+use opentui::native::{CapabilityFlags, Crop, Image, ImageProtocol};
 use opentui::prelude::*;
+use std::sync::Arc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const MINT: Color = Color::rgb(110, 231, 193);
@@ -67,16 +69,70 @@ fn place(w: &impl Widget, x: u32, y: u32, width: u32, height: u32) {
 struct Slot {
     view: ImageView,
     note: Text,
-    size: Option<(u32, u32)>,
+    raster: Option<Arc<Raster>>,
+    uploaded: Option<Crop>,
     pan_step: (f64, f64),
 }
 
 impl Slot {
-    fn draw(&mut self, index: usize, count: usize, size: (u32, u32), top: u32, cam: Camera) {
+    // Each RGBA pixel can occupy over five bytes on the wire. For very
+    // large zooms and long strips only upload the visible source rectangle.
+    fn upload(&mut self, app: &App, crop: Crop, count: usize) -> opentui::Result<()> {
+        let pixels = &self.raster.as_ref().unwrap().pixels;
+        let (w, h) = pixels.dimensions();
+        let limit = 10_000_000 / count as u32;
+        let tiled = w * h > limit;
+        let region = if tiled {
+            crop
+        } else {
+            Crop {
+                left: 0,
+                top: 0,
+                width: w,
+                height: h,
+            }
+        };
+        if self.uploaded != Some(region) {
+            let tile;
+            let data = if tiled {
+                let area =
+                    image::imageops::crop_imm(pixels, crop.left, crop.top, crop.width, crop.height);
+                let ratio = (f64::from(limit) / f64::from(crop.width * crop.height)).sqrt();
+                tile = if ratio < 1.0 {
+                    image::imageops::thumbnail(
+                        &*area,
+                        ((crop.width as f64 * ratio) as u32).max(1),
+                        ((crop.height as f64 * ratio) as u32).max(1),
+                    )
+                } else {
+                    area.to_image()
+                };
+                &tile
+            } else {
+                pixels
+            };
+            let image =
+                Image::from_rgba(app.session().context(), data.width(), data.height(), data)?;
+            self.view.crop(None).image(Some(image));
+            self.uploaded = Some(region);
+        }
+        self.view.crop((!tiled).then_some(crop));
+        Ok(())
+    }
+
+    fn draw(
+        &mut self,
+        app: &App,
+        index: usize,
+        count: usize,
+        size: (u32, u32),
+        top: u32,
+        cam: Camera,
+    ) {
         let (cols, rows) = size;
         let width = cols / count as u32;
         let x = if index == 0 { 0 } else { cols - width };
-        let Some((iw, ih)) = self.size else {
+        let Some((iw, ih)) = self.raster.as_ref().map(|page| page.pixels.dimensions()) else {
             place(&self.note, x, top + rows / 2, width, 1);
             return;
         };
@@ -91,12 +147,17 @@ impl Slot {
             }
         };
         self.pan_step = (step(w, iw), step(h, ih));
-        self.view.crop(Some(Crop {
+        let crop = Crop {
             left,
             top: top_px,
             width: w,
             height: h,
-        }));
+        };
+        if let Err(e) = self.upload(app, crop, count) {
+            self.note.set_text(format!("无法显示 · {e}")).fg(WARN);
+            place(&self.note, x, top + rows / 2, width, 1);
+            return;
+        }
         let (fw, fh) = self.view.fitted_size(width, rows, cell);
         // Align the two inner edges so a scanned spread meets at the spine.
         let start = if count == 1 {
@@ -116,6 +177,7 @@ pub struct Ui {
     footer: Text,
     body: Text,
     slots: [Slot; 2],
+    protocol: ImageProtocol,
     cols: u32,
     rows: u32,
 }
@@ -142,12 +204,14 @@ impl Ui {
             Slot {
                 view,
                 note: text().align(Alignment::Center).truncate(true),
-                size: None,
+                raster: None,
+                uploaded: None,
                 pan_step: (0., 0.),
             }
         });
         Self {
             slots,
+            protocol,
             title: text().bg(PANEL),
             status: text().bg(PANEL).fg(MINT).align(Alignment::Right),
             footer: text().bg(PANEL).fg(DIM),
@@ -161,37 +225,69 @@ impl Ui {
         for slot in &mut self.slots {
             slot.view.crop(None).image(None).visible(false);
             slot.note.set_text("正在读取…").fg(DIM);
-            slot.size = None;
+            slot.raster = None;
+            slot.uploaded = None;
             slot.pan_step = (0., 0.);
         }
     }
 
-    pub fn loaded(&mut self, app: &App, page: &Page) {
-        let slot = &mut self.slots[page.slot];
-        let image = page
-            .pixels
-            .as_ref()
-            .map_err(|e| e.to_string())
-            .and_then(|pixels| {
-                Image::from_rgba(
-                    app.session().context(),
-                    pixels.width(),
-                    pixels.height(),
-                    pixels,
-                )
-                .map(|image| (image, pixels.dimensions()))
-                .map_err(|e| e.to_string())
-            });
-        match image {
-            Ok((image, size)) => {
-                slot.view.image(Some(image));
-                slot.size = Some(size);
+    /// Compute physical pixels per page, including zoom. Text-only output
+    /// has just two color samples per cell, so avoid full-size image uploads.
+    pub fn target(&self, app: &App, count: usize, cam: Camera, full: bool) -> Target {
+        let (cols, rows) = app.size();
+        let session = app.session();
+        let pixels = session.resolution();
+        let blocks = match self.protocol {
+            ImageProtocol::Blocks => true,
+            ImageProtocol::Auto => session.capabilities().is_ok_and(|c| {
+                c.image_protocol == ImageProtocol::Blocks
+                    || (c.image_protocol == ImageProtocol::Auto
+                        && !c.flags.contains(CapabilityFlags::KITTY_GRAPHICS)
+                        && !c.flags.contains(CapabilityFlags::SIXEL))
+            }),
+            _ => false,
+        };
+        let (pw, ph) = if blocks {
+            // Retain extra samples for the half-block renderer's area filtering.
+            (u32::from(cols) * 2, u32::from(rows) * 4)
+        } else {
+            pixels.unwrap_or((u32::from(cols) * 10, u32::from(rows) * 20))
+        };
+        let visible_rows = rows.saturating_sub(if full { 0 } else { 2 }).max(1);
+        let scale = cam.zoom * if blocks { 1.0 } else { 1.25 };
+        Target {
+            width: ((pw as f64 / count as f64 * scale).ceil() as u32).max(1),
+            height: ((ph as f64 * f64::from(visible_rows) / f64::from(rows.max(1)) * scale).ceil()
+                as u32)
+                .max(1),
+            fit_width: cam.width,
+        }
+    }
+
+    /// Install both slots within a single event, before the next paint.
+    pub fn present(&mut self, spread: &Spread) {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            slot.pan_step = (0., 0.);
+            let next = spread.slots.get(i);
+            if let Some(Ok(page)) = next {
+                if slot
+                    .raster
+                    .as_ref()
+                    .is_some_and(|old| Arc::ptr_eq(old, page))
+                {
+                    continue;
+                }
+                slot.raster = Some(page.clone());
+            } else {
+                slot.view.crop(None).image(None).visible(false);
+                slot.raster = None;
+                if let Some(Err(e)) = next {
+                    slot.note
+                        .set_text(format!("无法显示 · {}", clean(e)))
+                        .fg(WARN);
+                }
             }
-            Err(e) => {
-                slot.note
-                    .set_text(format!("无法显示 · {}", clean(&e)))
-                    .fg(WARN);
-            }
+            slot.uploaded = None;
         }
     }
 
@@ -243,10 +339,10 @@ impl Ui {
         self.footer.set_text(clip(footer, self.cols as usize));
     }
 
-    pub fn pages(&mut self, count: usize, cam: Camera, full: bool) {
+    pub fn pages(&mut self, app: &App, count: usize, cam: Camera, full: bool) {
         let top = if full { 0 } else { 1 };
         for (i, slot) in self.slots.iter_mut().enumerate().take(count) {
-            slot.draw(i, count, (self.cols, self.rows - 2 * top), top, cam);
+            slot.draw(app, i, count, (self.cols, self.rows - 2 * top), top, cam);
         }
     }
 

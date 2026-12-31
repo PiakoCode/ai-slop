@@ -57,6 +57,12 @@ struct Args {
     /// 禁用阅读进度
     #[arg(long)]
     no_history: bool,
+    /// 解码后图片缓存上限（MiB），0 关闭缓存及预加载
+    #[arg(long, default_value_t=256,value_parser=clap::value_parser!(u32).range(0..=16384))]
+    cache_mib: u32,
+    /// 沿阅读方向预加载的页数，反向保留一半，0 关闭预加载
+    #[arg(long,default_value_t=4,value_parser=clap::value_parser!(u8).range(0..=32))]
+    preload: u8,
     /// 终端图像协议
     #[arg(long, value_enum, default_value = "auto")]
     protocol: Protocol,
@@ -77,11 +83,18 @@ fn main() -> Result<()> {
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "请在交互式终端中运行"
     );
-    let app = App::new(AppOptions {
+    let mut options = AppOptions {
         tab_focus: false,
         light_theme: None,
         ..Default::default()
-    })?;
+    };
+    // Keep both Kitty placements inside one frame even on high-DPI displays.
+    // Block output only needs the default queue.
+    if !matches!(args.protocol, Protocol::Blocks) {
+        options.host.session.max_bytes = 64 * 1024 * 1024;
+        options.host.session.span_capacity = 1024;
+    }
+    let app = App::new(options)?;
     let reader = reader::Reader::attach(&app, args)?;
     let result = app.run();
     reader.borrow().save()?;
