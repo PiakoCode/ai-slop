@@ -914,18 +914,22 @@ def shorten(text, width):
     return take(text, width - 1 - text_width(tail)) + "…" + tail
 
 
-def status_layout(size, hidden, position, name, message):
+def status_layout(size, hidden, position, name, message, show_shortcuts=False):
     cols, rows = size
-    if hidden or cols < 2 or rows < 2:
+    if cols < 2 or rows < 2:
         return ()
     width = cols - 1
-    # Only terminal geometry and display modes may change the image area.
-    prefix = position + "  "
-    if message:
-        prefix += message + "  "
-    summary = shorten(prefix + name, width) if text_width(prefix) >= width else (
-        prefix + shorten(name, width - text_width(prefix)))
-    return (summary, *help_lines(width)[:rows - 2])
+    lines = []
+    if not hidden:
+        prefix = position + "  "
+        if message:
+            prefix += message + "  "
+        summary = shorten(prefix + name, width) if text_width(prefix) >= width else (
+            prefix + shorten(name, width - text_width(prefix)))
+        lines.append(summary)
+    if show_shortcuts:
+        lines.extend(help_lines(width)[:rows - 1 - len(lines)])
+    return tuple(lines)
 
 
 def line_at(row, label):
@@ -1131,6 +1135,7 @@ class Browser:
         self.reset_frame()
         self.selected = None
         self.hide_status = self.args.no_status
+        self.show_shortcuts = False
         self.maximized = False
         self.playing = self.args.slideshow is not None
         self.interval = self.args.slideshow or 3.0
@@ -1211,7 +1216,8 @@ class Browser:
             notes.append("播放中")
         message = " · ".join(notes)
         position = f"{self.index + 1}/{len(self.images)}"
-        return status_layout(size, self.hide_status or self.maximized, position, self.name, message)
+        return status_layout(size, self.hide_status or self.maximized, position, self.name,
+                             message, show_shortcuts=self.show_shortcuts)
 
     def start_animation(self):
         if self.phase == "shown" and not self.animation_tried and self.data:
@@ -1235,7 +1241,8 @@ class Browser:
             self.out.bar = self.out.visible_bar = b""
             self.out.last_bar = None
         # Status messages never invalidate a frame. Geometry, display mode and selection do.
-        state = self.index, size, self.cell, self.hide_status, self.maximized
+        state = (self.index, size, self.cell, self.hide_status, self.maximized,
+                 self.show_shortcuts)
         if resized or state != self.selected:
             self.selected = state
             self.name = str(self.images[self.index].relative_to(self.directory))
@@ -1378,9 +1385,13 @@ class Browser:
             self.move((self.index + 1) % len(self.images))
         elif key in (b"f", b"F"):
             self.maximized = not self.maximized
+            self.show_shortcuts = False
         elif key == b"\t":
             self.hide_status = not (self.hide_status or self.maximized)
             self.maximized = False
+            self.show_shortcuts = False
+        elif key == b"?":
+            self.show_shortcuts = not self.show_shortcuts
         elif key in (b" ", b"o", b"c", b"C"):
             self.action += 1
             if key == b" ":
@@ -1430,7 +1441,7 @@ class Browser:
 def main():
     parser = argparse.ArgumentParser(
         description="用 timg 浏览图片，默认浏览当前目录",
-        epilog="h/k 上一张，j/l 下一张，gg 第一张，G 最后一张，c 复制路径，C 复制文件，o 系统打开，f 最大化/还原图片，Tab 切换状态栏，动图自动循环，空格控制幻灯片，q 退出",
+        epilog="h/k 上一张，j/l 下一张，gg 第一张，G 最后一张，c 复制路径，C 复制文件，o 系统打开，f 最大化/还原图片，Tab 切换状态栏，? 显示/隐藏快捷键，动图自动循环，空格控制幻灯片，q 退出",
     )
     parser.add_argument("path", nargs="?", type=Path, metavar="图片或目录",
                         help="浏览指定目录，或从指定图片开始浏览同目录中的图片")
