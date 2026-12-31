@@ -1,0 +1,126 @@
+use super::*;
+use image::{Rgb, RgbImage};
+use opentui::{
+    prelude::Color,
+    testing::{Capture, TestApp},
+};
+use std::{fs, io::Write, path::Path, time::Duration};
+use tempfile::TempDir;
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+fn fixture() -> TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    for (name, color) in [
+        ("10.png", [0, 0, 255]),
+        ("2.png", [0, 255, 0]),
+        ("1.png", [255, 0, 0]),
+    ] {
+        RgbImage::from_pixel(90, 120, Rgb(color))
+            .save(temp.path().join(name))
+            .unwrap();
+    }
+    temp
+}
+
+fn app(path: &Path, args: &[&str]) -> TestApp {
+    let mut a = Args::parse_from(
+        ["cbz-reader", "--protocol", "blocks", "--no-history"]
+            .into_iter()
+            .chain(args.iter().copied()),
+    );
+    a.path = Some(path.to_owned());
+    let app = TestApp::new(92, 26);
+    reader::Reader::attach(&app, a).unwrap();
+    app
+}
+
+fn ready(app: &TestApp) -> Capture {
+    for _ in 0..150 {
+        let frame = app.render();
+        if !frame.text().contains("正在读取") {
+            return frame;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("未完成渲染 {}", app.render().text());
+}
+
+#[test]
+fn folder_spread_reverses_real_pixels_and_arrow_keys() {
+    let dir = fixture();
+    let view = app(dir.path(), &["--double"]);
+    let frame = ready(&view);
+    assert!(frame.row(0).contains("1.png │ 2.png"), "{}", frame.text());
+    let red = Color::rgb(255, 0, 0);
+    let green = Color::rgb(0, 255, 0);
+    assert_eq!(frame.cell(40, 10).unwrap().fg, red);
+    assert_eq!(frame.cell(51, 10).unwrap().fg, green);
+    view.press("r");
+    let frame = ready(&view);
+    assert_eq!(frame.cell(40, 10).unwrap().fg, green);
+    assert_eq!(frame.cell(51, 10).unwrap().fg, red);
+    view.press("left");
+    let frame = ready(&view);
+    assert!(frame.row(0).contains("10.png"));
+    assert_eq!(frame.cell(46, 10).unwrap().fg, Color::rgb(0, 0, 255));
+    view.press("right");
+    assert!(ready(&view).row(0).contains("1–2 / 3"));
+    view.press("v");
+    assert!(ready(&view).row(0).contains("1 / 3"));
+    view.press("left");
+    assert!(ready(&view).row(0).contains("2 / 3"));
+}
+
+#[test]
+fn cbz_jump_contents_zoom_and_resize() {
+    let dir = fixture();
+    let path = dir.path().join("测试.cbz");
+    let mut zip = ZipWriter::new(fs::File::create(&path).unwrap());
+    for name in ["1.png", "10.png", "2.png"] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(&fs::read(dir.path().join(name)).unwrap())
+            .unwrap();
+    }
+    zip.finish().unwrap();
+    let view = app(&path, &["--double", "--rtl"]);
+    assert!(ready(&view).row(0).contains("2.png │ 1.png"));
+    view.press("t");
+    let frame = view.render();
+    assert!(frame.row(2).contains("2.png"));
+    view.press("down");
+    view.press("enter");
+    assert!(ready(&view).row(0).contains("10.png │ 2.png"));
+    view.type_text("1\n");
+    view.type_text("w+");
+    view.resize(72, 18);
+    assert!(ready(&view).text().contains("125%"));
+    view.press("tab");
+    assert!(!view.render().text().contains("折页"));
+    view.press("escape");
+    assert!(view.render().text().contains("书架") || view.render().text().contains("选择"));
+}
+
+#[test]
+fn directory_browse_and_broken_page() {
+    let dir = fixture();
+    fs::write(dir.path().join("2.png"), b"bad").unwrap();
+    let view = app(dir.path(), &["--browse"]);
+    let frame = view.render();
+    assert!(frame.row(2).contains("1.png"), "{}", frame.text());
+    view.press("down");
+    view.press("enter");
+    assert!(ready(&view).row(0).contains("1 / 3"));
+    view.press("right");
+    assert!(ready(&view).text().contains("无法显示"));
+    view.press("right");
+    assert!(ready(&view).text().contains("10.png"));
+}
+
+#[test]
+fn resume_uses_legacy_progress_format() {
+    let temp = fixture();
+    let path = Path::new("/book.cbz");
+    library::save(temp.path(), path, 4).unwrap();
+    assert_eq!(library::resume(Some(temp.path()), path), Some(4));
+    assert_eq!(library::resume(None, path), None);
+}

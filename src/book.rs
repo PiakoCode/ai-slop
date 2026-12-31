@@ -54,8 +54,12 @@ impl Book {
         };
 
         let book = Book { source };
-        ensure!(book.len() > 0, "漫画中没有可用的图片");
+        ensure!(!book.is_empty(), "漫画中没有可用的图片");
         Ok(book)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn len(&self) -> usize {
@@ -213,10 +217,10 @@ fn decode_zip_name<'a>(raw: &'a [u8], decoded: &'a str, marked_utf8: bool) -> Co
         return Cow::Borrowed(name);
     }
     // Unmarked GBK names sometimes also decode as UTF-8, for example 页.
-    if let Some(legacy) = GB18030.decode_without_bom_handling_and_without_replacement(raw) {
-        if utf8.is_none() || contains_han(&legacy) {
-            return legacy;
-        }
+    if let Some(legacy) = GB18030.decode_without_bom_handling_and_without_replacement(raw)
+        && (utf8.is_none() || contains_han(&legacy))
+    {
+        return legacy;
     }
     Cow::Borrowed(utf8.unwrap_or(decoded))
 }
