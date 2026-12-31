@@ -101,6 +101,90 @@ fn cbz_jump_contents_zoom_and_resize() {
 }
 
 #[test]
+fn cbz_rtl_publishes_complete_spreads_with_a_partial_cache_hit() {
+    use cbz_reader::{book::Book, layout, scale::Target};
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("双页.cbz");
+    let mut zip = ZipWriter::new(fs::File::create(&path).unwrap());
+    for (name, size, rgb) in [("2.png", 96, [0, 255, 0]), ("1.png", 32, [255, 0, 0])] {
+        let pixels = RgbImage::from_pixel(size, size, Rgb(rgb));
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(pixels.as_raw(), size, size, ExtendedColorType::Rgb8)
+            .unwrap();
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(&png).unwrap();
+    }
+    zip.finish().unwrap();
+
+    let app = TestApp::new(80, 24);
+    let book = Book::open(&path).unwrap();
+    let pages = layout::spread(0, book.len(), true, true);
+    let loader = loader::Loader::new(
+        book,
+        app.proxy(),
+        loader::Options {
+            budget: 1024 * 1024,
+            ahead: 0,
+        },
+    );
+    let received = Rc::new(RefCell::new(Vec::new()));
+    let messages = received.clone();
+    app.on_message::<loader::Spread>(move |_, spread| {
+        messages
+            .borrow_mut()
+            .push((spread.ticket, spread.slots.clone()));
+    });
+
+    // The small page stays suitable as the target grows. The final request also
+    // drains messages from the preceding request without a timing-based sleep.
+    for (ticket, size) in [(1, 32), (2, 64), (3, 96)] {
+        let view = loader::View {
+            pages: pages.clone(),
+            target: Target {
+                width: size,
+                height: size,
+                fit_width: false,
+            },
+            double: true,
+        };
+        assert!(loader.load(ticket, view, true).is_none(), "ticket {ticket}");
+        assert!(
+            app.wait_until(Duration::from_secs(3), || {
+                received.borrow().iter().any(|(id, _)| *id == ticket)
+            }),
+            "ticket {ticket} did not publish"
+        );
+    }
+
+    let received = received.borrow();
+    assert_eq!(
+        received.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    let mut previous = None;
+    for ((_, slots), width) in received.iter().zip([32, 64, 96]) {
+        let [left, right] = slots.as_slice() else {
+            panic!("expected two slots")
+        };
+        let (left, right) = (left.as_ref().unwrap(), right.as_ref().unwrap());
+        assert_eq!(left.pixels.get_pixel(0, 0).0, [0, 255, 0, 255]);
+        assert_eq!(right.pixels.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!((left.pixels.width(), right.pixels.width()), (width, 32));
+        if let Some(warm) = previous {
+            assert!(
+                Arc::ptr_eq(warm, right),
+                "right slot should reuse the cached raster"
+            );
+        }
+        previous = Some(right);
+    }
+}
+
+#[test]
 fn directory_browse_and_broken_page() {
     let dir = fixture();
     fs::write(dir.path().join("2.png"), b"bad").unwrap();
