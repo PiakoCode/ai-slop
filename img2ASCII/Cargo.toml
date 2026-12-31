@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Turn pictures into colored character mosaics and other ASCII art"
-license = "MIT"
+license = "GPL-3.0-only"
 publish = false
 
 [lib]

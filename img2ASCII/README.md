@@ -56,5 +56,5 @@ cargo build --release
 
 ## 许可
 
-- 本项目代码：[MIT](LICENSE)
+- 本项目代码：[GNU 通用公共许可证第 3 版（GPL-3.0-only）](LICENSE) · Copyright (c) 2026 img2ascii contributors
 - 内置字体 JetBrains Mono：[SIL Open Font License 1.1](assets/OFL.txt)
