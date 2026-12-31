@@ -1,0 +1,1486 @@
+#!/usr/bin/env python3
+"""Browse a directory with timg, optionally starting at a specific image."""
+
+import argparse
+import base64
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import errno
+import fcntl
+import math
+import mmap
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+import unicodedata
+
+EXTENSIONS = set("""
+.jpg .jpeg .jpe .jfif .png .apng .gif .webp .bmp .tif .tiff .ico .svg .svgz
+.avif .heic .heif .jxl .qoi .ppm .pgm .pbm .pnm .pam .tga .xpm .exr .jp2
+""".split())
+
+
+WHEEL_INTERVAL = 0.12
+RENDER_TIMEOUT = 120.0
+RENDER_RETRY_DELAY = 0.3
+RENDER_MAX_ATTEMPTS = 3
+
+
+def mouse_key(button, x, y, size):
+    if button == 64:
+        return b"wheel-up"
+    if button == 65:
+        return b"wheel-down"
+    if button == 0 and 1 <= y <= size.lines and 1 <= x <= size.columns:
+        return b"arrow-D" if x <= size.columns // 2 else b"arrow-C"
+    return None
+
+
+class TerminalInput:
+    """Replay input received during terminal detection before reading the tty."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        self.pending = deque()
+
+    def available(self):
+        return self.pending or select.select([self.fd], [], [], 0.1)[0]
+
+    def read(self, count):
+        if self.pending:
+            return bytes(self.pending.popleft() for _ in range(min(count, len(self.pending))))
+        return os.read(self.fd, count)
+
+    def read_control_string(self, osc):
+        # Consume terminal replies such as OSC 11 or DCS version reports.
+        previous_escape = False
+        for _ in range(4096):
+            if not self.available():
+                return
+            char = self.read(1)
+            if not char:
+                return
+            if osc and char == b"\x07":
+                return
+            if previous_escape and char == b"\\":
+                return
+            previous_escape = char == b"\x1b"
+
+    def read_key(self, size):
+        key = self.read(1)
+        if key != b"\x1b":
+            return key
+        # Arrow keys use ESC [ or ESC O depending on the terminal mode.
+        if not self.available():
+            return key
+        prefix = self.read(1)
+        if prefix == b"]":
+            self.read_control_string(True)
+            return None
+        if prefix in (b"P", b"_", b"^", b"X"):
+            self.read_control_string(False)
+            return None
+        if prefix not in (b"[", b"O"):
+            return None
+        sequence = b""
+        while len(sequence) < 40 and self.available():
+            char = self.read(1)
+            if not char:
+                return b""
+            sequence += char
+            if sequence == b"M" and prefix == b"[":
+                # Legacy mouse reports carry three raw bytes after CSI M.
+                raw = bytearray()
+                while len(raw) < 3 and self.available():
+                    chunk = self.read(3 - len(raw))
+                    if not chunk:
+                        return b""
+                    raw.extend(chunk)
+                if len(raw) == 3:
+                    return mouse_key(raw[0] - 32, raw[1] - 32, raw[2] - 32, size)
+                return None
+            if b"@" <= char <= b"~":
+                if sequence in (b"A", b"B", b"C", b"D"):
+                    return b"arrow-" + sequence
+                # SGR presses end in M. Ignore releases (m) to avoid double steps.
+                press = re.fullmatch(rb"<(\d+);(\d+);(\d+)M", sequence)
+                if press:
+                    return mouse_key(*map(int, press.groups()), size)
+                return None
+        return None
+
+
+def desktop_environment():
+    env = os.environ.copy()
+    if not env.get("WAYLAND_DISPLAY") and not env.get("SSH_CONNECTION"):
+        runtime = Path(env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+        sockets = []
+        for candidate in runtime.glob("wayland-*"):
+            try:
+                if candidate.is_socket() and candidate.stat().st_uid == os.getuid():
+                    sockets.append(candidate)
+            except OSError:
+                continue
+        if len(sockets) == 1:
+            env["WAYLAND_DISPLAY"] = str(sockets[0])
+
+    return env
+
+
+def clipboard_commands(as_file):
+    env = desktop_environment()
+    if shutil.which("wl-copy") and env.get("WAYLAND_DISPLAY"):
+        yield (["wl-copy", "--type", "text/uri-list"] if as_file else ["wl-copy"]), env
+    if not as_file and env.get("DISPLAY") and shutil.which("xsel"):
+        yield ["xsel", "--clipboard", "--input"], env
+    if shutil.which("xclip") and env.get("DISPLAY"):
+        mime = "text/uri-list" if as_file else "UTF8_STRING"
+        yield ["xclip", "-selection", "clipboard", "-t", mime], env
+
+
+def copy_to_clipboard(path, as_file):
+    if as_file and not path.is_file():
+        return "复制失败，文件不存在"
+    data = (path.as_uri() + "\r\n").encode() if as_file else os.fsencode(path)
+    error = "未找到可用的 Wayland/wl-copy 或 X11/xclip"
+    for command, env in clipboard_commands(as_file):
+        # Clipboard owners can keep stderr open after the parent exits.
+        try:
+            with tempfile.TemporaryFile() as log:
+                result = subprocess.run(command, input=data, env=env, timeout=3,
+                                        stdout=subprocess.DEVNULL, stderr=log)
+                if result.returncode == 0:
+                    return "已复制文件" if as_file else "已复制路径"
+                log.seek(0)
+                detail = log.readline(512).decode(errors="replace").strip()
+                error = f"{command[0]} {detail or result.returncode}"
+        except subprocess.TimeoutExpired:
+            error = f"{command[0]} 连接超时"
+        except OSError as exc:
+            error = str(exc)
+    if not as_file:
+        # OSC 52 only supports text and has no success acknowledgement.
+        encoded = base64.b64encode(data).decode("ascii")
+        return f"\033]52;c;{encoded}\a".encode()
+    return f"复制失败 {error}"
+
+
+def image_pixels(data):
+    header = data[:1024]
+    for pattern in (rb"width=(\d+)px;height=(\d+)px", rb'\x1bP[0-9;]*q"\d+;\d+;(\d+);(\d+)'):
+        match = re.search(pattern, header)
+        if match:
+            return int(match[1]), int(match[2])
+    # Kitty's PNG payload begins with the signature and IHDR dimensions.
+    png = re.search(rb"\x1b_G[^;]*;(iVBORw0KGgo[A-Za-z0-9+/]{21})", header)
+    if png:
+        return struct.unpack(">II", base64.b64decode(png[1])[16:24])
+    return None
+
+
+def terminal_profile(diagnostics):
+    mode = re.search(rb"Effective pixelation: Using (quarter|half|kitty|iterm2|sixel)", diagnostics)
+    if not mode:
+        return None
+    protocol = mode[1][:1].decode()
+    cell = re.search(rb"cell-pixels: ([1-9]\d*)x([1-9]\d*)", diagnostics)
+    dimensions = (int(cell[1]), int(cell[2])) if cell else (9, 18)
+    return protocol, dimensions
+
+
+class Window:
+    """Wake select on SIGWINCH, including a resize back to the same size."""
+
+    def __init__(self):
+        self.reader, self.writer = os.pipe()
+        os.set_blocking(self.reader, False)
+        os.set_blocking(self.writer, False)
+        self.old_handler = signal.signal(signal.SIGWINCH, self.notify)
+        self.last = None
+        self.settle_at = 0.0
+
+    def notify(self, signum, frame):
+        try:
+            os.write(self.writer, b"x")
+        except BlockingIOError:
+            pass  # A queued notification already wakes the event loop.
+
+    def measure(self, fallback):
+        try:
+            notified = bool(os.read(self.reader, 65536))
+        except BlockingIOError:
+            notified = False
+        # Read rows and pixel dimensions atomically during window drags.
+        raw = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, bytes(8))
+        rows, cols, width, height = struct.unpack("HHHH", raw)
+        cell = fallback
+        if rows and cols and width >= cols and height >= rows:
+            cell = width // cols, height // rows
+        size = os.terminal_size((cols, rows))
+        changed = self.last is not None and (notified or self.last != (size, cell))
+        self.last = size, cell
+        if changed:
+            self.settle_at = time.monotonic() + 0.075
+        return size, cell, changed
+
+    def close(self):
+        signal.signal(signal.SIGWINCH, self.old_handler)
+        os.close(self.reader)
+        os.close(self.writer)
+
+
+def parse_background_reply(data):
+    match = re.search(rb"rgba?:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})", data)
+    if not match:
+        return None
+    channels = [round(int(part, 16) * 255 / (16 ** len(part) - 1)) for part in match.groups()]
+    return "#{:02x}{:02x}{:02x}".format(*channels)
+
+
+def query_background(keyboard, timeout=0.2):
+    try:
+        sys.stdout.buffer.write(b"\033]11;?\033\\")
+        sys.stdout.buffer.flush()
+    except OSError:
+        return None
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while len(data) < 8192:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([keyboard.fd], [], [], remaining)[0]:
+            break
+        chunk = os.read(keyboard.fd, 1024)
+        if not chunk:
+            break
+        data.extend(chunk)
+        reply = re.search(rb"\x1b\]11;[^\x07\x1b]*(?:\x07|\x1b\\)", data)
+        if reply:
+            keyboard.pending.extend(data[:reply.start()])
+            keyboard.pending.extend(data[reply.end():])
+            return parse_background_reply(reply[0])
+    keyboard.pending.extend(data)
+    return None
+
+
+def detect_terminal(keyboard):
+    # Probe with one pixel so even the first real image loads asynchronously.
+    # Query the background here with a short timeout; timg's own auto query
+    # waits much longer on terminals that do not implement OSC 11.
+    background = query_background(keyboard) or "black"
+    try:
+        result = subprocess.run(
+            ["timg", "--frames=1", "-g1x1", "--verbose", "-o", os.devnull,
+             "-b" + background, "-"],
+            input=b"P6\n1 1\n255\n\0\0\0", stderr=subprocess.PIPE, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "q", background, (9, 18)
+    profile = terminal_profile(result.stderr)
+    if not profile:
+        return "q", background, (9, 18)
+    protocol, dimensions = profile
+    return protocol, "none" if protocol in "ki" else background, dimensions
+
+
+def render_size(size, protocol, cell):
+    if protocol in "qh":
+        return size
+    # Off-screen timg and the animation tty both use 9x18 pixel cells.
+    cols, rows = size
+    cw, ch = cell
+    return max(1, cols * cw // 9), max(1, rows * ch // 18)
+
+
+def render_command(path, size, profile, cell, upscale=False):
+    protocol, background, _ = profile
+    cols, rows = render_size(size, protocol, cell)
+    options = ["-C"] if protocol in "qh" else []
+    if upscale:
+        options.append("-U")
+    options.append(f"-g{cols}x{rows}")
+    return ["timg", "--frames=1", "-p" + protocol, "-b" + background, *options, str(path)]
+
+
+def webp_animated(path):
+    if path.suffix.lower() != ".webp":
+        return False
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(21)
+    except OSError:
+        return False
+    return len(header) == 21 and header[12:16] == b"VP8X" and bool(header[20] & 2)
+
+
+def stop_process(process):
+    if process.poll() is None:
+        process.kill()
+    process.wait()
+
+
+def file_version(path):
+    try:
+        stat = path.stat()
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+    except OSError:
+        return None
+
+
+class Preloader:
+    """Keep five frames in memory and batch consecutive off-screen renders."""
+
+    def __init__(self, images, profile):
+        self.images = images
+        self.profile = profile
+        self.frames = {}
+        self.running = {}
+        self.keys = []
+        self.index = None
+        self.extra = None
+        self.staged = None
+        self.retry = set()
+        self.failures = {}
+
+    def cancel(self, batch):
+        process, output, _ = self.running.pop(batch)
+        stop_process(process)
+        output.close()
+
+    def close(self):
+        for batch in list(self.running):
+            self.cancel(batch)
+        if self.staged:
+            self.staged[1].close()
+
+    def select(self, index, size, cell, upscale=False):
+        count = len(self.images)
+        def key_at(step):
+            path = self.images[(index + step) % count]
+            return path, file_version(path), size, cell, upscale
+
+        direction = 0
+        if self.index is not None and count > 5:
+            if index == (self.index + 1) % count:
+                direction = 1
+            elif index == (self.index - 1) % count:
+                direction = -1
+        self.index = index
+        steps = (0, 1, -1, 2, -2) if direction >= 0 else (0, -1, 1, -2, 2)
+        self.keys = [key_at(step) for step in steps[:count]]
+
+        # A sequential step usually needs only one new neighbour. Render one
+        # more in the same process, leaving it on disk until the next step.
+        self.extra = key_at(3 * direction) if direction else None
+        self.retry.intersection_update(self.keys)
+        for key in list(self.failures):
+            if key not in self.keys:
+                del self.failures[key]
+        for key in list(self.frames):
+            if key not in self.keys:
+                del self.frames[key]
+        if self.staged:
+            key, output = self.staged
+            if key in self.keys:
+                self.remember(key, output.read())
+            output.close()
+            self.staged = None
+        for batch in list(self.running):
+            if not any(key in self.keys for key in batch):
+                self.cancel(batch)
+        current = self.keys[0]
+        if len(self.running) == 2 and current not in self.frames and not self.busy(current):
+            self.cancel(max(self.running, key=lambda batch: min(
+                self.keys.index(k) for k in batch if k in self.keys)))
+
+    def busy(self, key):
+        return any(key in batch for batch in self.running)
+
+    def remember(self, key, data):
+        # Some libav decoders emit extra frames even with --frames=1.
+        if key[0].suffix.lower() in (".png", ".apng", ".webp"):
+            rewind = re.search(rb"[\n\r](?=\x1b\[\d+A)", data)
+            if rewind:
+                data = data[:rewind.end()]
+        self.frames[key] = data
+        self.failures.pop(key, None)
+        self.retry.discard(key)
+
+    def fail(self, key):
+        if key not in self.keys:
+            return
+        attempts, _ = self.failures.get(key, (0, 0.0))
+        attempts += 1
+        if attempts < RENDER_MAX_ATTEMPTS:
+            self.failures[key] = (attempts, time.monotonic() + RENDER_RETRY_DELAY * attempts)
+            return
+        self.remember(key, b"")
+
+    def collect(self, batch, output, success):
+        # timg wraps each file in hide/show-cursor sequences. Never guess the
+        # mapping if a decoder skipped an input or the output format differs.
+        with output:
+            if len(batch) == 1:
+                key = batch[0]
+                if key not in self.keys:
+                    return
+                if success:
+                    output.seek(0)
+                    if data := output.read():
+                        self.remember(key, data)
+                        return
+                self.fail(key)
+                return
+            if success and os.fstat(output.fileno()).st_size:
+                with mmap.mmap(output.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    marker = b"\033[?25h\033[?25l"
+                    pos = data.find(marker)
+                    if pos >= 0 and data.find(marker, pos + len(marker)) < 0:
+                        split = pos + len(marker) // 2
+                        if batch[0] in self.keys:
+                            self.remember(batch[0], data[:split])
+                        if batch[1] in self.keys:
+                            self.remember(batch[1], data[split:])
+                        elif batch[1] == self.extra and self.staged is None:
+                            tail = os.fdopen(os.dup(output.fileno()), "rb")
+                            tail.seek(split)
+                            self.staged = batch[1], tail
+                            self.failures.pop(batch[1], None)
+                            self.retry.discard(batch[1])
+                        return
+            self.retry.update(key for key in batch if key in self.keys)
+
+    def poll(self):
+        now = time.monotonic()
+        for batch, (process, output, started) in list(self.running.items()):
+            if process.poll() is None:
+                if now - started < RENDER_TIMEOUT:
+                    continue
+                stop_process(process)
+            del self.running[batch]
+            self.collect(batch, output, process.returncode == 0)
+
+        missing = []
+        for key in self.keys:
+            if key in self.frames or self.busy(key):
+                continue
+            failure = self.failures.get(key)
+            if failure and now < failure[1]:
+                continue
+            missing.append(key)
+        while len(self.running) < 2 and missing:
+            key = missing.pop(0)
+            batch = (key,)
+            # Render the selection and failed batch members individually.
+            if key != self.keys[0] and key not in self.retry:
+                if missing and missing[0] not in self.retry:
+                    batch += (missing.pop(0),)
+                elif (self.extra and key == self.keys[3] and not self.busy(self.extra)
+                      and self.staged is None):
+                    batch += (self.extra,)
+            path, _, size, cell, upscale = key
+            command = render_command(path, size, self.profile, cell, upscale)
+            command.extend(str(k[0]) for k in batch[1:])
+            output = tempfile.TemporaryFile()
+            try:
+                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
+                                           stderr=subprocess.DEVNULL)
+            except OSError:
+                self.collect(batch, output, False)
+                continue
+            self.running[batch] = process, output, time.monotonic()
+        return self.frames.get(self.keys[0])
+
+
+def may_animate(path):
+    suffix = path.suffix.lower()
+    if suffix in (".gif", ".apng"):
+        return True
+    if suffix == ".webp":
+        return webp_animated(path)
+    if suffix != ".png":
+        return False
+    try:
+        with path.open("rb") as stream:
+            # APNG's animation control chunk precedes the first image data.
+            if stream.read(8) != b"\x89PNG\r\n\x1a\n":
+                return False
+            while len(chunk := stream.read(8)) == 8:
+                if chunk[4:] == b"acTL":
+                    return True
+                if chunk[4:] in (b"IDAT", b"IEND"):
+                    break
+                stream.seek(int.from_bytes(chunk[:4], "big") + 4, os.SEEK_CUR)
+    except OSError:
+        pass
+    return False
+
+
+def gif_delays(path):
+    """Read GIF frame durations from Graphic Control Extensions."""
+    def skip_blocks(first=None):
+        while True:
+            if first is None:
+                size = stream.read(1)
+                if not size:
+                    return False
+                first = size[0]
+            if first == 0:
+                return True
+            stream.seek(first, os.SEEK_CUR)
+            first = None
+
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(13)
+            if len(header) < 13 or header[:6] not in (b"GIF87a", b"GIF89a"):
+                return
+            packed = header[10]
+            if packed & 0x80:
+                stream.seek(3 * (1 << ((packed & 7) + 1)), os.SEEK_CUR)
+            delay = 0.1
+            while block := stream.read(1):
+                if block == b";":
+                    return
+                if block == b"!":
+                    label = stream.read(1)
+                    if label == b"\xf9":
+                        size = stream.read(1)
+                        if not size or size[0] < 4:
+                            return
+                        data = stream.read(size[0])
+                        if len(data) < 4:
+                            return
+                        raw = int.from_bytes(data[1:3], "little")
+                        delay = raw / 100 if raw else 0.1
+                        if not skip_blocks():
+                            return
+                    elif not skip_blocks():
+                        return
+                elif block == b",":
+                    descriptor = stream.read(9)
+                    if len(descriptor) < 9:
+                        return
+                    packed = descriptor[8]
+                    if packed & 0x80:
+                        stream.seek(3 * (1 << ((packed & 7) + 1)), os.SEEK_CUR)
+                    if not stream.read(1) or not skip_blocks():
+                        return
+                    yield delay
+                    delay = 0.1
+                else:
+                    return
+    except (OSError, struct.error):
+        return
+
+
+def frame_delays(path):
+    """Read frame durations only. timg handles decoding and compositing."""
+    if path.suffix.lower() == ".gif":
+        yield from gif_delays(path)
+        return
+    webp = path.suffix.lower() == ".webp"
+    try:
+        with path.open("rb") as stream:
+            stream.seek(12 if webp else 8)
+            while len(header := stream.read(8)) == 8:
+                if webp:
+                    tag, size = struct.unpack("<4sI", header)
+                    end = stream.tell() + size + size % 2
+                    if tag == b"ANMF" and size >= 16:
+                        yield int.from_bytes(stream.read(16)[12:15], "little") / 1000
+                else:
+                    size, tag = struct.unpack(">I4s", header)
+                    end = stream.tell() + size + 4
+                    if tag == b"fcTL" and size == 26:
+                        num, den = struct.unpack(">HH", stream.read(24)[20:24])
+                        yield num / (den or 100)
+                stream.seek(end)
+    except (OSError, struct.error):
+        return
+
+
+class Animation:
+    """Stream timed timg frames only for the selected image."""
+
+    def __init__(self, path, size, profile, cell, preview, upscale=False):
+        mode, background, _ = profile
+        cols, rows = render_size(size, mode, cell)
+        self.path = path
+        self.buffer = bytearray()
+        self.text_mode = mode in "qh"
+        self.terminator = b"\r" if mode == "s" else b"\n"
+        self.lines = max(1, preview.count(b"\n")) if self.text_mode else None
+        self.scan = self.advanced = 0
+        self.frames = 0
+        self.master = None
+        self.query = b""
+        # Use the image decoder for GIF and libav for animated WebP/APNG.
+        self.video = path.suffix.lower() != ".gif"
+        args = ["timg", "-E", "-p" + mode, "-b" + background, f"-g{cols}x{rows}"]
+        if upscale:
+            args.append("-U")
+        args.extend(["-V", "--loops=1"] if self.video else ["--loops=-1"])
+        self.pending = deque()
+        self.cache = deque() if self.video else None
+        self.cached_bytes = 0
+        self.replaying = False
+        self.next_frame = 0
+        self.delays = frame_delays(path)
+        slave = subprocess.DEVNULL
+        try:
+            if self.text_mode:
+                args.append("-C")
+            else:
+                # Native graphics animation needs a tty reporting pixel dimensions.
+                # A private tty keeps timg's queries away from keyboard input.
+                self.master, slave = os.openpty()
+                geometry = struct.pack("HHHH", rows, cols, cols * 9, rows * 18)
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, geometry)
+            self.process = subprocess.Popen(
+                [*args, str(path)], stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+        except (OSError, struct.error):
+            if self.master is not None:
+                os.close(self.master)
+            raise
+        finally:
+            if slave >= 0:
+                os.close(slave)
+
+    def close(self):
+        if self.delays is not None:
+            self.delays.close()
+        if self.replaying:
+            return
+        stop_process(self.process)
+        self.process.stdout.close()
+        if self.master is not None:
+            os.close(self.master)
+            self.master = None
+
+    def schedule(self, frame):
+        duration = next(self.delays, None)
+        if duration is None:
+            if not self.video:
+                self.delays = frame_delays(self.path)
+                duration = next(self.delays, None)
+            if duration is None:
+                duration = 0.1
+        self.next_frame = time.monotonic() + max(0.01, duration)
+        if self.cache is not None:
+            self.cached_bytes += len(frame)
+            if self.cached_bytes > 24 * 1024 * 1024 or len(self.cache) >= 1000:
+                self.cache = None
+            else:
+                self.cache.append((frame, duration))
+
+    def replay(self):
+        frame, duration = self.cache[0]
+        self.cache.rotate(-1)
+        self.next_frame = time.monotonic() + max(0.01, duration)
+        return frame
+
+    def answer_query(self):
+        # The protocol is already fixed by -p. Answer the private tty's
+        # status and device-attribute probes without querying the real terminal.
+        try:
+            chunk = os.read(self.master, 256)
+            if chunk:
+                self.query = (self.query + chunk)[-32:]
+                if self.query.endswith(b"\x1b[5n"):
+                    os.write(self.master, b"\x1b[0n")
+                    self.query = b""
+                elif self.query.endswith(b"\x1b[c"):
+                    os.write(self.master, b"\x1b[?1;2c")
+                    self.query = b""
+                return
+        except OSError as exc:
+            # Linux reports EIO when the renderer closes the slave tty.
+            if exc.errno != errno.EIO:
+                raise
+        os.close(self.master)
+        self.master = None
+
+    def read(self):
+        chunk = os.read(self.process.stdout.fileno(), 65536)
+        if not chunk:
+            return None
+        self.buffer.extend(chunk)
+        if self.text_mode:
+            return self.text_frames()
+        frames = []
+        while (end := self.buffer.find(self.terminator)) >= 0:
+            frame = self.buffer[:end + 1]
+            del self.buffer[:end + 1]
+            frames.append(strip_rewind(frame))
+        self.frames += len(frames)
+        return frames
+
+    def text_frames(self):
+        # Deltas depend on all earlier updates. Keep row progress across reads.
+        frames = []
+        start = 0
+        for move in ROW_MOVE.finditer(self.buffer, self.scan):
+            self.advanced += (int(move[1]) if move[1] else 1) or 1
+            if self.advanced >= self.lines:
+                frames.append(strip_rewind(self.buffer[start:move.end()]))
+                start = move.end()
+                self.advanced = 0
+        if start:
+            del self.buffer[:start]
+        # A cursor-down sequence may straddle two reads. Only revisit that suffix.
+        tail = self.buffer.rfind(b"\x1b", max(0, len(self.buffer) - 16))
+        self.scan = len(self.buffer)
+        if tail >= 0 and re.fullmatch(rb"\x1b(?:\[\d*)?", self.buffer[tail:]):
+            self.scan = tail
+        self.frames += len(frames)
+        return frames
+
+
+ROW_MOVE = re.compile(rb"\n|\x1b\[(\d*)B")
+
+
+def strip_rewind(frame):
+    rewind = re.match(rb"\x1b\[\d+A", frame)
+    if rewind:
+        del frame[:rewind.end()]
+    return frame
+
+
+def kitty_id(data):
+    match = re.search(rb"\x1b_G[^;]*?\bi=(\d+)", data[:160])
+    return match[1] if match else None
+
+
+def display_width(char):
+    if unicodedata.category(char) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in "WF" else 1
+
+
+def text_width(text):
+    return sum(display_width(char) for char in text)
+
+
+def wrap_text(text, width):
+    """Wrap text to terminal cells without dropping any content."""
+    width = max(1, width)
+    clean = "".join(char if char.isprintable() else "?" for char in text)
+    clusters = []
+    for char in clean:
+        size = display_width(char)
+        if size == 0 and clusters:
+            clusters[-1] = (clusters[-1][0] + char, clusters[-1][1])
+        elif size > width:
+            clusters.append(("?", 1))
+        else:
+            clusters.append((char, size))
+    lines = []
+    position = 0
+    while position < len(clusters):
+        while position < len(clusters) and clusters[position][0] == " ":
+            position += 1
+        if position == len(clusters):
+            break
+        used = 0
+        end = position
+        while end < len(clusters) and used + clusters[end][1] <= width:
+            used += clusters[end][1]
+            end += 1
+        if end == position:
+            end = position + 1  # A single wide glyph in a one-cell space.
+        elif end < len(clusters):
+            # Prefer a natural boundary, but hard-wrap unbroken text if needed.
+            for cut in range(end, position, -1):
+                if clusters[cut - 1][0] in (" ", "/", "·"):
+                    end = cut
+                    break
+        line = "".join(char for char, _ in clusters[position:end]).rstrip(" ")
+        if line:
+            lines.append(line)
+        position = end
+    return lines or [""]
+
+
+HINT_ITEMS = (
+    ("←/↑/h/k", "上一张"),
+    ("↓/→/j/l", "下一张"),
+    ("gg/G", "首末"),
+    ("f", "最大化"),
+    ("Tab", "隐藏"),
+    ("c/C", "复制"),
+    ("o", "打开"),
+    ("q", "退出"),
+)
+
+
+def pad_right(text, width):
+    return text + " " * max(0, width - text_width(text))
+
+
+def help_lines(width):
+    """Lay shortcut hints out as left- and right-aligned rows."""
+    count = len(HINT_ITEMS)
+    for rows in range(1, count + 1):
+        base, extra = divmod(count, rows)
+        counts = [base + (1 if index < extra else 0) for index in range(rows)]
+        chunks = []
+        start = 0
+        for amount in counts:
+            row = HINT_ITEMS[start:start + amount]
+            start += amount
+            needed = sum(text_width(key) + 1 + text_width(label)
+                         for key, label in row)
+            needed += 2 * (len(row) - 1)
+            if needed > width:
+                break
+            chunks.append(row)
+        if len(chunks) != rows:
+            continue
+        lines = []
+        index = 0
+        while index < len(chunks):
+            end = index + 1
+            while end < len(chunks) and len(chunks[end]) == len(chunks[index]):
+                end += 1
+            group = chunks[index:end]
+            columns = len(group[0])
+            if columns == 1:
+                for row in group:
+                    key, label = row[0]
+                    gap = width - text_width(key) - text_width(label)
+                    lines.append(key + " " * gap + label)
+                index = end
+                continue
+            widths = [
+                max(text_width(row[column][0]) + 1 + text_width(row[column][1])
+                    for row in group)
+                for column in range(columns)
+            ]
+            spare = width - sum(widths) - 2 * (columns - 1)
+            each, remainder = divmod(spare, columns - 1)
+            gaps = [2 + each + (1 if column < remainder else 0)
+                    for column in range(columns - 1)]
+            for row in group:
+                cells = [
+                    pad_right(key, cell_width - text_width(label)) + label
+                    for (key, label), cell_width in zip(row, widths)
+                ]
+                line = cells[0]
+                for gap, cell in zip(gaps, cells[1:]):
+                    line += " " * gap + cell
+                lines.append(line)
+            index = end
+        return lines
+    # Extremely narrow windows still get every shortcut, wrapped as text.
+    lines = []
+    for key, label in HINT_ITEMS:
+        lines.extend(wrap_text(f"{key}  {label}", width))
+    return lines
+
+
+def exit_on_signal(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+def shorten(text, width):
+    """Keep both ends of a filename, giving the extension priority."""
+    text = "".join(c if c.isprintable() else "?" for c in text)
+    if width <= 0:
+        return ""
+    if text_width(text) <= width:
+        return text
+
+    def take(chars, budget):
+        result = []
+        for char in chars:
+            budget -= display_width(char)
+            if budget < 0:
+                break
+            result.append(char)
+        return "".join(result)
+
+    tail = take(reversed(text), min(width - 1, max(5, width // 2)))[::-1]
+    return take(text, width - 1 - text_width(tail)) + "…" + tail
+
+
+def status_layout(size, hidden, position, name, message):
+    cols, rows = size
+    if hidden or cols < 2 or rows < 2:
+        return ()
+    width = cols - 1
+    # Only terminal geometry and display modes may change the image area.
+    prefix = position + "  "
+    if message:
+        prefix += message + "  "
+    summary = shorten(prefix + name, width) if text_width(prefix) >= width else (
+        prefix + shorten(name, width - text_width(prefix)))
+    return (summary, *help_lines(width)[:rows - 2])
+
+
+def line_at(row, label):
+    return f"\033[0m\033[?25l\033[{row};1H\033[2K{label}".encode()
+
+
+class TerminalOutput:
+    """Prioritize the newest status without splicing text into graphics escapes."""
+
+    def __init__(self):
+        # Opening a separate descriptor leaves stdin and the parent shell blocking.
+        self.fd = os.open(os.ttyname(sys.stdout.fileno()),
+                          os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        self.active = deque()
+        self.writing_image = False
+        self.pictures = deque()
+        self.controls = deque()
+        self.bar = b""
+        self.visible_bar = b""
+        self.last_bar = None
+        self.kitty = None
+
+    @property
+    def pending(self):
+        return bool(self.active or self.bar or self.controls or self.pictures)
+
+    @property
+    def busy(self):
+        return self.writing_image or bool(self.pictures)
+
+    def discard_picture(self):
+        # Kitty uploads span many escape strings. Cancelling one string does
+        # not cancel the upload. Drop only frames that have not started.
+        self.pictures.clear()
+
+    def update_bar(self, size, lines):
+        state = size, lines
+        if state == self.last_bar:
+            return
+        previous_height = len(self.last_bar[1]) if self.last_bar else 0
+        self.last_bar = state
+        _, rows = size
+        height = len(lines)
+        self.visible_bar = b"".join(
+            line_at(rows - height + 1 + index, label)
+            for index, label in enumerate(lines)
+        )
+        clear = b"".join(
+            line_at(row, "")
+            for row in range(max(1, rows - previous_height + 1), rows - height + 1)
+        )
+        self.bar = clear + self.visible_bar
+
+    def pump(self):
+        # Never interrupt an in-flight control string. Between frames, the
+        # status slot is replaceable, so key repeats cannot build a text backlog.
+        budget = 256 * 1024
+        while budget and self.pending:
+            if not self.active:
+                if self.bar:
+                    self.active.append(memoryview(self.bar))
+                    self.bar = b""
+                elif self.controls:
+                    self.active.append(memoryview(self.controls.popleft()))
+                else:
+                    position, body, current, replace = self.pictures.popleft()
+                    prefix = b"\033[?2026h"
+                    tail = b"\033[?2026l"
+                    if self.kitty and (replace or self.kitty != current):
+                        delete = b"\033_Ga=d,d=I,q=2,i=" + self.kitty + b"\033\\"
+                        if replace:
+                            prefix += delete
+                        else:
+                            tail = delete + tail
+                    if replace:
+                        # Erase all prior placements, including margins left by
+                        # a smaller image, then restore the latest status.
+                        prefix += b"\033[0m\033[H\033[2J" + self.visible_bar
+                    self.active.extend((memoryview(prefix + position), body, memoryview(tail)))
+                    self.writing_image = True
+                    self.kitty = current
+            view = self.active[0]
+            try:
+                sent = os.write(self.fd, view[:budget])
+            except BlockingIOError:
+                return
+            if not sent:
+                return
+            if sent == len(view):
+                self.active.popleft()
+            else:
+                self.active[0] = view[sent:]
+            if not self.active:
+                self.writing_image = False
+            budget -= sent
+
+    def close(self):
+        os.close(self.fd)
+        if self.active:
+            sys.stdout.buffer.write(b"\x18\033\\\033[?2026l")
+            sys.stdout.buffer.flush()
+
+
+def draw(out, data, size, cell, name, animation=None):
+    cols, rows = size
+    cw, ch = cell
+    pixels = image_pixels(data)
+    left = 1
+    if pixels:
+        height = (pixels[1] + ch - 1) // ch
+        left += max(0, (cols * cw - pixels[0]) // (2 * cw))
+    else:
+        height = animation.lines if animation and animation.text_mode else max(1, data.count(b"\n"))
+    top = 1 + max(0, (rows - height) // 2)
+    position = f"\033[{top};{left}H".encode()
+    end = len(data) - (6 if data.endswith(b"\033[?25h") else 0)
+    if data.endswith(b"\n", 0, end):
+        end -= 1
+    if data:
+        body = memoryview(data)[:end]
+    else:
+        lines = wrap_text(f"无法显示 {name}", max(1, cols - 1))[:max(1, rows)]
+        top = 1 + max(0, (rows - len(lines)) // 2)
+        position = f"\033[{top};{left}H".encode()
+        body = memoryview(b"".join(
+            line_at(top + index, line) for index, line in enumerate(lines)
+        ))
+    out.pictures.append((position, body, kitty_id(data), animation is None))
+
+
+def natural_key(name):
+    return tuple(int(part) if part.isdecimal() else part
+                 for part in re.split(r"(\d+)", name.casefold()))
+
+
+def list_images(directory, recursive):
+    # Visit the root first, then naturally sorted subdirectories. Skip symlink loops.
+    for root, folders, files in os.walk(directory):
+        folders.sort(key=lambda name: (natural_key(name), name))
+        for name in sorted(files, key=lambda name: (natural_key(name), name)):
+            path = Path(root) / name
+            if path.suffix.lower() in EXTENSIONS and path.is_file():
+                yield path
+        if not recursive:
+            break
+
+
+class ImageOpener:
+    """Launch the desktop's default handler without blocking navigation."""
+
+    def __init__(self, path):
+        self.env = desktop_environment()
+        self.commands = iter([["open", str(path)]] if sys.platform == "darwin" else [
+            ["gio", "open", path.as_uri()],
+            ["xdg-open", str(path)],
+        ])
+        self.process = None
+        self.error = "没有可用的打开命令"
+
+    def poll(self):
+        if self.process is not None:
+            code = self.process.poll()
+            if code is None:
+                return None
+            with self.log:
+                if code == 0:
+                    return ""
+                self.log.seek(0)
+                lines = self.log.read(4096).decode(errors="replace").strip().splitlines()
+                self.error = lines[-1] if lines else f"{self.process.args[0]} 退出码 {code}"
+        for command in self.commands:
+            if not shutil.which(command[0]):
+                continue
+            self.log = tempfile.TemporaryFile()
+            try:
+                self.process = subprocess.Popen(
+                    command, env=self.env, start_new_session=True,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=self.log,
+                )
+                return None
+            except OSError as exc:
+                self.log.close()
+                self.error = str(exc)
+        return f"打开失败 {self.error}"
+
+
+class Browser:
+    def __init__(self, args, images, directory, start):
+        self.args = args
+        self.images = images
+        self.directory = directory
+        self.fd = sys.stdin.fileno()
+        self.keyboard = TerminalInput(self.fd)
+        self.original = termios.tcgetattr(self.fd)
+        self.running = True
+        self.index = self.images.index(start) if start is not None else 0
+        self.out = TerminalOutput()
+        self.window = Window()
+        self.clipboard = ThreadPoolExecutor(max_workers=1)
+        self.copies = []
+        self.animation = None
+        self.preloader = None
+        self.reset_frame()
+        self.selected = None
+        self.hide_status = self.args.no_status
+        self.maximized = False
+        self.playing = self.args.slideshow is not None
+        self.interval = self.args.slideshow or 3.0
+        self.deadline = None
+        self.openers = []
+        self.pending_g = False
+        self.last_wheel = None
+        self.wheel_deadline = 0.0
+        self.last_move = -1.0
+        self.paint_after = 0.0
+        self.notice = ""
+        self.action = 0
+
+    def enter_screen(self):
+        tty.setcbreak(self.fd, termios.TCSANOW)
+        attributes = termios.tcgetattr(self.fd)
+        attributes[3] &= ~termios.ISIG
+        termios.tcsetattr(self.fd, termios.TCSANOW, attributes)
+        sequence = b"\033[?1049h\033[?25l"
+        if not self.args.no_mouse:
+            sequence += b"\033[?1006h\033[?1000h"
+        sys.stdout.buffer.write(sequence)
+        sys.stdout.buffer.flush()
+
+    def stop_animation(self):
+        if self.animation is not None:
+            self.animation.close()
+            self.animation = None
+
+    def poll_actions(self):
+        for token, job in self.copies[:]:
+            if job.done():
+                self.copies.remove((token, job))
+                result = job.result()
+                if isinstance(result, bytes):
+                    self.out.controls.append(result)
+                    result = "已请求终端复制路径 (OSC 52)，请粘贴确认"
+                if token == self.action:
+                    self.notice = result
+        for token, opener in self.openers[:]:
+            error = opener.poll()
+            if error is not None:
+                self.openers.remove((token, opener))
+                if error and token == self.action:
+                    self.notice = error
+
+    def move(self, index):
+        if self.index == index:
+            return
+        now = time.monotonic()
+        self.paint_after = now + 0.045 if now - self.last_move < 0.09 else now
+        self.last_move = now
+        self.index = index
+        self.action += 1
+        self.notice = ""
+        self.deadline = None
+        self.selected = None
+
+    def reset_frame(self):
+        self.phase = "new"
+        self.data = None
+        self.out.discard_picture()
+        self.stop_animation()
+        self.animation_tried = False
+
+    def status(self, size):
+        # Selection and action feedback are independent of render completion.
+        notes = []
+        if self.pending_g:
+            notes.append("g…")
+        if self.notice:
+            notes.append(self.notice)
+        if self.phase != "shown":
+            notes.append("加载中")
+        elif not self.data:
+            notes.append("无法显示")
+        if self.playing:
+            notes.append("播放中")
+        message = " · ".join(notes)
+        position = f"{self.index + 1}/{len(self.images)}"
+        return status_layout(size, self.hide_status or self.maximized, position, self.name, message)
+
+    def start_animation(self):
+        if self.phase == "shown" and not self.animation_tried and self.data:
+            self.animation_tried = True
+            path = self.images[self.index]
+            if may_animate(path):
+                try:
+                    self.animation = Animation(path, self.area, self.preloader.profile,
+                                               self.cell, self.data, self.maximized)
+                except (OSError, struct.error):
+                    pass
+
+    def input_waiting(self):
+        return self.keyboard.pending or select.select([self.fd, self.window.reader], [], [], 0)[0]
+
+    def render(self):
+        size, self.cell, resized = self.window.measure(self.preloader.profile[2])
+        valid = size.columns >= 2 and size.lines >= 1
+        self.ready = valid and time.monotonic() >= self.window.settle_at
+        if resized:
+            self.out.bar = self.out.visible_bar = b""
+            self.out.last_bar = None
+        # Status messages never invalidate a frame. Geometry, display mode and selection do.
+        state = self.index, size, self.cell, self.hide_status, self.maximized
+        if resized or state != self.selected:
+            self.selected = state
+            self.name = str(self.images[self.index].relative_to(self.directory))
+            self.reset_frame()
+        if self.phase == "writing" and not self.out.busy:
+            self.phase = "shown"
+            if self.playing and self.deadline is None:
+                self.deadline = time.monotonic() + self.interval
+        lines = self.status(size)
+        self.area = os.terminal_size((size.columns, size.lines - len(lines)))
+        if self.ready:
+            self.out.update_bar(size, lines)
+        self.out.pump()
+        if not self.ready or self.input_waiting():
+            return
+        self.start_animation()
+        if self.phase == "new":
+            self.preloader.select(self.index, self.area, self.cell, self.maximized)
+            self.phase = "loading"
+        if self.phase == "loading" or self.preloader.running:
+            self.data = self.preloader.poll()
+        if (self.phase == "loading" and self.data is not None and not self.out.busy
+                and time.monotonic() >= self.paint_after and not self.input_waiting()):
+            draw(self.out, self.data, self.area, self.cell, self.name)
+            self.phase = "writing"
+            self.out.pump()
+
+    def wait_for_event(self):
+        if self.keyboard.pending or select.select([self.fd], [], [], 0)[0]:
+            self.handle_key(self.keyboard.read_key(self.area))
+            return
+        if self.phase == "writing" and not self.out.busy:
+            return
+        delay = 0.01 if (self.ready and self.preloader.running) or self.copies else 0.2
+        if time.monotonic() < self.window.settle_at:
+            delay = min(delay, max(0, self.window.settle_at - time.monotonic()))
+        if self.ready and self.phase == "loading" and self.data is not None and not self.out.busy:
+            delay = min(delay, max(0, self.paint_after - time.monotonic()))
+        if self.ready and self.deadline is not None:
+            delay = min(delay, max(0, self.deadline - time.monotonic()))
+        inputs = [self.fd, self.window.reader]
+        if self.ready and self.animation is not None:
+            if not self.out.busy:
+                remaining = self.animation.next_frame - time.monotonic()
+                if remaining > 0:
+                    delay = min(delay, remaining)
+                elif self.animation.pending:
+                    frame = self.animation.pending.popleft()
+                    self.animation.schedule(frame)
+                    draw(self.out, frame, self.area, self.cell, self.name, self.animation)
+                    return
+                elif self.animation.replaying:
+                    draw(self.out, self.animation.replay(), self.area, self.cell, self.name, self.animation)
+                    return
+                else:
+                    inputs.append(self.animation.process.stdout)
+            if self.animation.master is not None and not self.animation.frames:
+                inputs.append(self.animation.master)
+        writers = [self.out.fd] if self.out.pending else []
+        readable, writable, _ = select.select(inputs, writers, [], delay)
+        if self.window.reader in readable:
+            return
+        if writable and self.fd not in readable:
+            self.out.pump()
+        if self.animation is not None and self.animation.master in readable:
+            readable.remove(self.animation.master)
+            self.animation.answer_query()
+        if self.fd in readable:
+            self.handle_key(self.keyboard.read_key(self.area))
+        else:
+            if self.ready and self.deadline is not None and time.monotonic() >= self.deadline:
+                self.move((self.index + 1) % len(self.images))
+                self.deadline = None if len(self.images) > 1 else time.monotonic() + self.interval
+            elif readable:
+                frames = self.animation.read()
+                if frames is None:
+                    if self.animation.cache and self.animation.frames > 1:
+                        self.animation.close()
+                        self.animation.replaying = True
+                    else:
+                        self.animation_tried = self.animation.frames <= 1
+                        self.stop_animation()
+                else:
+                    self.animation.pending.extend(frames)
+            return
+
+    def suspend(self):
+        self.stop_animation()
+        self.preloader.close()
+        self.preloader = Preloader(self.images, self.preloader.profile)
+        had_active = bool(self.out.active)
+        self.out.active.clear()
+        self.out.pictures.clear()
+        self.out.controls.clear()
+        self.out.bar = self.out.visible_bar = b""
+        self.out.last_bar = None
+        self.out.writing_image = False
+        termios.tcsetattr(self.fd, termios.TCSANOW, self.original)
+        restore = b"\x18\033\\" if had_active else b""
+        restore += b"\033[?1000l\033[?1006l\033[0m\033[?25h\033[?1049l"
+        sys.stdout.buffer.write(restore)
+        sys.stdout.buffer.flush()
+        previous_handler = signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTSTP)
+        signal.signal(signal.SIGTSTP, previous_handler)
+        self.enter_screen()
+        self.selected = None
+        self.deadline = None
+        self.notice = ""
+        self.last_move = -1.0
+        self.paint_after = 0.0
+        self.last_wheel = None
+
+    def handle_key(self, key):
+        if key is None:
+            return
+        if key in (b"wheel-up", b"wheel-down"):
+            if key == self.last_wheel and time.monotonic() < self.wheel_deadline:
+                return
+            self.last_wheel = key
+            key = b"arrow-A" if key == b"wheel-up" else b"arrow-B"
+            self.wheel_deadline = time.monotonic() + WHEEL_INTERVAL
+        else:
+            self.last_wheel = None
+        if key == b"g" and not self.pending_g:
+            self.pending_g = True
+            return
+        self.pending_g = False
+        if key in (b"", b"q", b"Q", b"\x1b", b"\x04", b"\x03"):
+            self.running = False
+        elif key == b"\x1a":
+            self.suspend()
+        elif key == b"g":
+            self.move(0)
+        elif key == b"G":
+            self.move(len(self.images) - 1)
+        elif key in (b"arrow-A", b"arrow-D", b"h", b"k"):
+            self.move((self.index - 1) % len(self.images))
+        elif key in (b"arrow-B", b"arrow-C", b"j", b"l"):
+            self.move((self.index + 1) % len(self.images))
+        elif key in (b"f", b"F"):
+            self.maximized = not self.maximized
+        elif key == b"\t":
+            self.hide_status = not (self.hide_status or self.maximized)
+            self.maximized = False
+        elif key in (b" ", b"o", b"c", b"C"):
+            self.action += 1
+            if key == b" ":
+                self.playing = not self.playing
+                self.deadline = time.monotonic() + self.interval if self.playing and self.phase == "shown" else None
+                self.notice = "" if self.playing else "已暂停"
+            elif key == b"o":
+                opener = ImageOpener(self.images[self.index])
+                self.notice = opener.poll()
+                if self.notice is None:
+                    self.openers.append((self.action, opener))
+                    self.notice = "已请求系统打开"
+            else:
+                for _, job in self.copies:
+                    job.cancel()
+                self.copies = [(token, job) for token, job in self.copies if not job.cancelled()]
+                self.copies.append((self.action, self.clipboard.submit(copy_to_clipboard, self.images[self.index], key == b"C")))
+                self.notice = "正在复制文件" if key == b"C" else "正在复制路径"
+
+    def run(self):
+        try:
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                signal.signal(signum, exit_on_signal)
+            self.enter_screen()
+            self.preloader = Preloader(self.images, detect_terminal(self.keyboard))
+            while self.running:
+                self.poll_actions()
+                self.render()
+                self.wait_for_event()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                signal.signal(signum, signal.SIG_IGN)
+            self.window.close()
+            self.clipboard.shutdown(wait=False, cancel_futures=True)
+            self.stop_animation()
+            if self.preloader is not None:
+                self.preloader.close()
+            termios.tcsetattr(self.fd, termios.TCSANOW, self.original)
+            self.out.close()
+            if not self.args.no_mouse:
+                print("\033[?1000l\033[?1006l", end="", flush=True)
+            print("\033[0m\033[?25h\033[?1049l", end="", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="用 timg 浏览图片，默认浏览当前目录",
+        epilog="h/k 上一张，j/l 下一张，gg 第一张，G 最后一张，c 复制路径，C 复制文件，o 系统打开，f 最大化/还原图片，Tab 切换状态栏，动图自动循环，空格控制幻灯片，q 退出",
+    )
+    parser.add_argument("path", nargs="?", type=Path, metavar="图片或目录",
+                        help="浏览指定目录，或从指定图片开始浏览同目录中的图片")
+    parser.add_argument("--no-mouse", action="store_true",
+                        help="关闭鼠标操作（默认滚轮切图，左键点击图片区域左半屏或右半屏切图）")
+    parser.add_argument("-r", "--recursive", action="store_true", help="递归浏览子目录")
+    parser.add_argument("--no-status", action="store_true",
+                        help="启动时隐藏状态栏，Tab 切换")
+    parser.add_argument("--slideshow", nargs="?", type=float, const=3.0, metavar="秒",
+                        help="自动播放，默认每 3 秒切换一次")
+    # A nonnumeric argument after --slideshow is the browsing path.
+    argv = sys.argv[1:]
+    for i, arg in enumerate(argv[:-1]):
+        if arg == "--":
+            break
+        if arg == "--slideshow":
+            try:
+                float(argv[i + 1])
+            except ValueError:
+                argv[i] = "--slideshow=3"
+    args = parser.parse_args(argv)
+    if args.slideshow is not None and (not math.isfinite(args.slideshow) or args.slideshow <= 0):
+        parser.error("播放间隔必须是正数")
+    start = None
+    try:
+        path = args.path.expanduser() if args.path is not None else Path.cwd()
+        if path.is_dir():
+            directory = path.resolve()
+        elif path.is_file():
+            if path.suffix.lower() not in EXTENSIONS:
+                parser.error(f"不支持的图片扩展名：{path}")
+            directory = path.parent.resolve()
+            start = directory / path.name
+        else:
+            parser.error(f"路径不存在或不是普通文件或目录：{path}")
+        images = list(list_images(directory, args.recursive))
+    except (OSError, RuntimeError) as exc:
+        parser.error(str(exc))
+    if start is not None and start not in images:
+        parser.error(f"目录中找不到指定图片：{start}")
+    if not images:
+        print(f"目录中没有图片：{directory}")
+        return 0
+    if not shutil.which("timg"):
+        sys.exit("未找到 timg，请先安装并加入 PATH。")
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit("请在交互式终端中运行。")
+
+    Browser(args, images, directory, start).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
