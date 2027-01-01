@@ -1,0 +1,4 @@
+*.cbz
+dist/
+/target/
+/.build-deps
