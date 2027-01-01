@@ -1,0 +1,4 @@
+/target/
+/vendor/opentui-native/
+*.sock
+.DS_Store
