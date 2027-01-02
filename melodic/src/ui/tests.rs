@@ -362,6 +362,27 @@ fn next_and_previous_track_and_restart_after_three_seconds() {
 }
 
 #[test]
+fn previous_restarting_track_announces_seek_to_mpris() {
+    let harness = Harness::new(100, 30, 4);
+    harness.app.press("enter");
+    harness.commands();
+    harness.mpris_updates();
+    harness.fake.set_state(|state| state.position = 12.0);
+    harness.tick();
+
+    harness.send_mpris(MprisControl::Previous);
+    assert_eq!(harness.commands(), vec![PlayerCommand::SeekAbsolute(0.0)]);
+    assert_eq!(harness.ui.model.borrow().position, 0.0);
+    assert!(harness.mpris_updates().iter().any(|update| matches!(
+        update,
+        MprisUpdate::Position {
+            micros: 0,
+            seeked: true
+        }
+    )));
+}
+
+#[test]
 fn release_advances_and_stops_at_the_end_when_repeat_is_off() {
     let harness = Harness::new(100, 30, 4);
     harness.app.press("enter");

@@ -1861,7 +1861,6 @@ impl Ui {
                 return;
             };
             if model.status != Status::Stopped && model.position > 3.0 {
-                model.position = 0.0;
                 Previous::SeekStart
             } else if model.shuffle {
                 if model.shuffle_order.len() != count
@@ -1897,10 +1896,7 @@ impl Ui {
         };
 
         match decision {
-            Previous::SeekStart => {
-                self.player.seek_absolute(0.0);
-                self.refresh();
-            }
+            Previous::SeekStart => self.seek_absolute_seconds(0.0),
             Previous::Play(index) => self.start_track(index, StartKind::Advance),
         }
     }

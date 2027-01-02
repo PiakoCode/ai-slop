@@ -51,6 +51,7 @@ fn play(
         path.to_path_buf()
     };
     let prepared = library::prepare(&source)?;
+    let session_source = std::fs::canonicalize(&source).unwrap_or(source);
     let initial_tracks = library::placeholder_tracks(&prepared);
     let (track_tx, track_rx) = std::sync::mpsc::channel();
     let worker_tx = track_tx.clone();
@@ -89,7 +90,7 @@ fn play(
         volume_prefs,
         session_prefs,
     );
-    ui.set_session_source(source);
+    ui.set_session_source(session_source);
     ui.attach_track_scan(track_rx);
     app.run()?;
     drop(ui);

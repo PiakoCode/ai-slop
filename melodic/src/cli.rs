@@ -33,7 +33,8 @@ A terminal music player built with Rust and OpenTUI.
 
 Arguments:
   [PATH]  Audio file or folder to play. Folders are scanned recursively.
-          Defaults to the current directory.
+          Defaults to the last opened source, or the current directory on the
+          first run.
 
 Options:
   -h, --help       Show this help
